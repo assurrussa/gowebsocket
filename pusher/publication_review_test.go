@@ -154,7 +154,7 @@ func TestNewerEventDecisionCannotUseOlderChannelGrant(t *testing.T) {
 			require.EqualValues(t, 2, sub.minGeneration)
 			require.Len(t, app.wake, 1)
 
-			work := s.due(app, time.Now())
+			work, _ := s.due(app, time.Now())
 			require.Len(t, work, 1)
 			start, decisions, err := s.authorize(t.Context(), app, []AccessRequest{work[0].request})
 			require.NoError(t, err)

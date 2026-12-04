@@ -18,14 +18,15 @@ import (
 )
 
 const (
-	writeTimeout    = 2 * time.Second
-	maxCommandBytes = 16 << 10
-	eventSubscribed = "pusher_internal:subscription_succeeded"
-	eventError      = "pusher:subscription_error"
-	closeProtocol   = 4007
-	closeRetryLater = 4100
-	privatePrefix   = "private-"
-	presencePrefix  = "presence-"
+	writeTimeout        = 2 * time.Second
+	maxCommandBytes     = 16 << 10
+	eventSubscribed     = "pusher_internal:subscription_succeeded"
+	eventError          = "pusher:subscription_error"
+	subscriptionRefused = "Subscription refused"
+	closeProtocol       = 4007
+	closeRetryLater     = 4100
+	privatePrefix       = "private-"
+	presencePrefix      = "presence-"
 )
 
 var errRetrySocket = errors.New("pusher: socket needs to resubscribe")
@@ -286,7 +287,12 @@ func (c *socket) handle(ctx context.Context, message command) bool {
 		c.reply("pusher:pong", "", "{}")
 	case "pusher:subscribe", "pusher:unsubscribe":
 		var params channelCommand
-		if json.Unmarshal(message.Data, &params) != nil || !validChannel(params.Channel) {
+		err := json.Unmarshal(message.Data, &params)
+		if !validChannel(params.Channel) {
+			c.badSubscription("", "Invalid channel")
+			return true
+		}
+		if err != nil {
 			c.badSubscription(params.Channel, "Invalid channel")
 			return true
 		}
@@ -300,7 +306,7 @@ func (c *socket) handle(ctx context.Context, message command) bool {
 					c.server.mu.Unlock()
 					return false
 				}
-				c.badSubscription(params.Channel, "Subscription refused")
+				c.badSubscription(params.Channel, subscriptionRefused)
 			}
 			return true
 		}
@@ -320,8 +326,11 @@ func (c *socket) reply(kind, name, data string) {
 }
 
 func (c *socket) badSubscription(name, message string) {
-	response := fmt.Sprintf(`{"type":"SubscriptionRefused","error":%q,"status":4300}`, message)
-	c.reply(eventError, name, response)
+	c.reply(eventError, name, subscriptionErrorData(message))
+}
+
+func subscriptionErrorData(message string) string {
+	return fmt.Sprintf(`{"type":"SubscriptionRefused","error":%q,"status":4300}`, message)
 }
 
 func (c *socket) closeForRetry(reason string) {

@@ -221,7 +221,14 @@ func (s *Server) validChannelGrant(d AccessDecision, minimum uint64, start time.
 		return false
 	}
 	d.TTL -= s.cfg.RefreshInterval
+	d.TTL -= s.minRenewalDelay()
 	return validGrant(d, minimum, start)
+}
+
+func (s *Server) minRenewalDelay() time.Duration {
+	// A source can keep returning the same absolute expiry. Bound how fast we
+	// recheck it as the remaining lifetime approaches zero.
+	return min(s.cfg.RefreshInterval, 5*time.Millisecond)
 }
 
 func validGrant(decision AccessDecision, minimum uint64, start time.Time) bool {
@@ -236,13 +243,21 @@ func (s *Server) setGrant(sub *subscription, start time.Time, decision AccessDec
 	sub.generation = decision.Generation
 	sub.minGeneration = max(sub.minGeneration, decision.Generation)
 	sub.deadline = start.Add(decision.TTL - s.cfg.RefreshInterval)
-	// Refresh before expiry while avoiding unbounded retries as the same
-	// underlying snapshot approaches the end of its validity.
-	margin := min(decision.TTL/2, 5*time.Second)
-	sub.refreshAt = maxTime(sub.deadline.Add(-margin), time.Now().Add(s.cfg.RefreshInterval))
+	now := time.Now()
+	minimum := s.minRenewalDelay()
+	elapsed := now.Sub(start)
+	// Leave time for another check with the observed latency and bound retries
+	// as the same underlying snapshot approaches the end of its validity.
+	margin := max(min(decision.TTL/2, 5*time.Second), elapsed+minimum)
+	slack := sub.deadline.Sub(now) - elapsed
+	gap := max(minimum, min(s.cfg.RefreshInterval, slack/2))
+	sub.refreshAt = maxTime(sub.deadline.Add(-margin), now.Add(gap))
 	sub.checkEvent = decision.CheckEvent
 	sub.paused = false
 	notify(sub.socket.wake)
+	if sub.refreshAt.Sub(now) < s.cfg.RefreshInterval {
+		notify(sub.socket.app.wake)
+	}
 }
 
 func maxTime(a, b time.Time) time.Time {
@@ -340,18 +355,30 @@ func (s *Server) renew(app *application) {
 		cancel()
 		workers.Wait()
 	}()
+	timer := time.NewTimer(time.Hour)
+	timer.Stop()
+	defer timer.Stop()
+	var renewAt <-chan time.Time
 	active := 0
 	for {
 		select {
 		case <-s.stop:
 			return
 		case <-app.wake:
+		case <-renewAt:
 		case <-finished:
 			active--
 		}
+		timer.Stop()
+		renewAt = nil
 		for active < renewalWorkers {
-			batch := s.due(app, time.Now())
+			batch, next := s.due(app, time.Now())
 			if len(batch) == 0 {
+				if delay := time.Until(next); !next.IsZero() && delay < s.cfg.RefreshInterval {
+					// Short leases can need renewal between maintenance ticks.
+					timer.Reset(delay)
+					renewAt = timer.C
+				}
 				break
 			}
 			// The dispatcher reserves at most one batch per worker.
@@ -379,26 +406,31 @@ func (s *Server) renewWorker(ctx context.Context, app *application, work <-chan 
 	}
 }
 
-func (s *Server) due(app *application, now time.Time) []renewal {
+func (s *Server) due(app *application, now time.Time) ([]renewal, time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return nil
+		return nil, time.Time{}
 	}
 	due := make([]renewal, 0, batchSize)
+	var next time.Time
 	for _, subs := range app.principals {
 		for sub := range subs {
-			if sub.closed || sub.refreshing || sub.socket.retry || now.Before(sub.refreshAt) {
+			if sub.closed || sub.refreshing || sub.socket.retry {
+				continue
+			}
+			if now.Before(sub.refreshAt) {
+				next = deadlineBefore(next, sub.refreshAt)
 				continue
 			}
 			sub.refreshing = true
 			due = append(due, renewal{sub: sub, version: sub.version, request: sub.request(nil)})
 			if len(due) == batchSize {
-				return due
+				return due, time.Time{}
 			}
 		}
 	}
-	return due
+	return due, next
 }
 
 func (s *Server) finishRenewal(work []renewal, start time.Time, decisions []AccessDecision, err error) {
@@ -436,7 +468,11 @@ func (s *Server) applyRenewal(take renewal, start time.Time, decision AccessDeci
 			sub.socket.requestRetry()
 			return false
 		}
+		generationChanged := decision.Generation != sub.generation
 		s.setGrant(sub, start, decision)
+		if generationChanged {
+			sub.resumeEvents(take.version)
+		}
 		return true
 	default:
 		s.pauseForRetry(sub, now)
@@ -500,12 +536,20 @@ func (s *Server) applyEventDecisions(
 			// An event lookup can see a newer policy before its invalidation
 			// reaches the gateway. Renew the channel at that generation.
 			sub.scheduleAuthorization(decision.Generation, now)
-			if sub.refreshing || !validGrant(decision, sub.minGeneration, start) {
+			if !validGrant(decision, sub.minGeneration, start) {
+				notify(app.wake)
+				continue
+			}
+			take.slot.version = sub.version
+			if sub.refreshing {
+				// Keep the positive decision in its queue slot while the
+				// current renewal finishes and a fresh one can catch up.
+				take.slot.until = start.Add(decision.TTL)
+				take.slot.waitingGeneration = decision.Generation
 				notify(app.wake)
 				continue
 			}
 			sub.refreshing = true
-			take.slot.version = sub.version
 			checks = append(checks, eventRenewal{
 				channel: renewal{sub: sub, version: sub.version, request: sub.request(nil)},
 				slot:    take.slot,

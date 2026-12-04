@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -74,10 +75,11 @@ type AccessRequest struct {
 
 // AccessDecision grants one request for at most TTL measured from the
 // caller's start time. TTL is nanoseconds in JSON. The server reserves one
-// maintenance interval from a channel lease for timely presence cleanup. A
-// transient per-request failure is Unavailable. Event and channel decisions
-// use the same policy generation. A newer event decision triggers a channel
-// renewal.
+// maintenance interval from a channel lease for timely presence cleanup.
+// The remaining lifetime must exceed the minimum renewal delay, which is the
+// smaller of the maintenance interval and 5ms. A transient per-request failure
+// is Unavailable. Event and channel decisions use the same policy generation.
+// A newer event decision triggers a channel renewal.
 type AccessDecision struct {
 	Allowed     bool          `json:"allowed"`
 	Unavailable bool          `json:"unavailable,omitempty"`
@@ -224,11 +226,21 @@ func validateConfig(cfg *Config) error {
 	if cfg.AuthorizeTimeout > (math.MaxInt64-bindingGrace)/time.Duration(cfg.MaxChannelsPerConnection) {
 		return fmt.Errorf("%w: channel limit and authorization timeout exceed the binding lifetime range", ErrInvalid)
 	}
-	greetingSize := len(connectionEstablishedFrame(longestSocketID, cfg.ActivityTimeout))
-	if cfg.MaxQueuedBytes < greetingSize {
-		return fmt.Errorf("%w: MaxQueuedBytes must allow the %d-byte connection greeting", ErrInvalid, greetingSize)
+	controlSize := maxControlFrameSize(cfg.ActivityTimeout)
+	if cfg.MaxQueuedBytes < controlSize {
+		return fmt.Errorf("%w: MaxQueuedBytes must allow a %d-byte control frame", ErrInvalid, controlSize)
 	}
 	return nil
+}
+
+func maxControlFrameSize(activityTimeout time.Duration) int {
+	// All valid channel names are ASCII and require no JSON escaping.
+	longestChannel := strings.Repeat("a", maxNameBytes)
+	return max(
+		len(connectionEstablishedFrame(longestSocketID, activityTimeout)),
+		len(encode(eventSubscribed, longestChannel, "{}")),
+		len(encode(eventError, longestChannel, subscriptionErrorData(subscriptionRefused))),
+	)
 }
 
 func connectionEstablishedFrame(id string, activityTimeout time.Duration) []byte {

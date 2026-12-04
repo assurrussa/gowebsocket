@@ -133,6 +133,36 @@ func testSuspendedRecovery(t *testing.T, queuePressure, denied bool) {
 	require.ErrorIs(t, c.writeFrame(&recordingWriter{}), errRetrySocket)
 }
 
+func TestShortChannelGrantsRenewBetweenMaintenanceTicks(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		var checks atomic.Int64
+		s := newHTTPPolicyTestServer(t, func(_ context.Context, requests []AccessRequest) ([]AccessDecision, error) {
+			checks.Add(1)
+			time.Sleep(20 * time.Millisecond)
+			return []AccessDecision{{Allowed: true, Generation: requests[0].MinGeneration, TTL: 150 * time.Millisecond}}, nil
+		})
+		app := s.byID[reviewApp]
+		c := writerSocket(s, app, "1.1")
+		c.stop = func() {}
+		s.mu.Lock()
+		app.sockets[c.id] = c
+		s.mu.Unlock()
+
+		cmd := registerRecoveryBinding(t, s, c, reviewPrivate)
+		require.NoError(t, s.subscribe(t.Context(), c, cmd))
+		time.Sleep(400 * time.Millisecond)
+		synctest.Wait()
+
+		s.mu.Lock()
+		sub := c.subs[reviewPrivate]
+		live := sub != nil && sub.topic != nil && sub.canDeliver(time.Now()) && !c.retry
+		s.mu.Unlock()
+		require.True(t, live, "a fresh grant must keep the subscription connected through repeated renewals")
+		require.Greater(t, checks.Load(), int64(4), "renewals should run between the 100ms maintenance ticks")
+	})
+}
+
 func TestAlignedSubscriptionsRenewBeforeTheirDeadline(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

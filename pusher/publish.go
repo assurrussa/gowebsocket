@@ -292,13 +292,14 @@ type eventCandidate struct {
 // A pending publication owns its place in the subscription's queue while the
 // host checks it. The server mutex protects the slot and the queue.
 type pendingPublication struct {
-	version   uint64
-	until     time.Time
-	discarded bool
+	version           uint64
+	until             time.Time // Expiry of a positive event decision.
+	waitingGeneration uint64    // Nonzero until the channel authorizes this generation.
+	discarded         bool
 }
 
 func (f frame) awaitingPolicy() bool {
-	return f.pending != nil && f.pending.until.IsZero()
+	return f.pending != nil && (f.pending.until.IsZero() || f.pending.waitingGeneration != 0)
 }
 
 func (f frame) policyDeadline() time.Time {
@@ -311,6 +312,18 @@ func (f frame) policyDeadline() time.Time {
 func (f frame) policyStale(now time.Time) bool {
 	return f.pending != nil && (f.pending.version != f.sub.version ||
 		(!f.pending.until.IsZero() && !now.Before(f.pending.until)))
+}
+
+// resumeEvents revalidates the queued decisions after a fresh channel grant.
+// The slot's version must still match the authorization that requested it.
+func (sub *subscription) resumeEvents(previousVersion uint64) {
+	for _, f := range sub.socket.queue {
+		slot := f.pending
+		if f.sub == sub && slot != nil && slot.waitingGeneration == sub.generation && slot.version == previousVersion {
+			slot.version = sub.version
+			slot.waitingGeneration = 0
+		}
+	}
 }
 
 // Discover the size of the policy audience and reserve space for it before
