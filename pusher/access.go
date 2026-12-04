@@ -2,6 +2,7 @@ package pusher
 
 import (
 	"context"
+	"sync"
 	"time"
 
 	"github.com/assurrussa/gowebsocket/internal/safety"
@@ -139,7 +140,11 @@ func (a *application) pause(sub *subscription, now time.Time, reported uint64) {
 	if reported != 0 && sub.generation >= floor && sub.minGeneration >= floor {
 		return
 	}
-	sub.minGeneration = max(sub.minGeneration, floor)
+	sub.scheduleAuthorization(floor, now)
+}
+
+func (sub *subscription) scheduleAuthorization(minimum uint64, now time.Time) {
+	sub.minGeneration = max(sub.minGeneration, minimum)
 	sub.version++
 	sub.paused = true
 	sub.refreshAt = now
@@ -243,7 +248,6 @@ type renewal struct {
 	sub     *subscription
 	version uint64
 	request AccessRequest
-	payload []byte
 }
 
 func (s *Server) maintain(app *application) {
@@ -276,34 +280,59 @@ func (s *Server) maintain(app *application) {
 	}
 }
 
+// Renewing one app in parallel allows a burst of aligned leases to fit in
+// the renewal margin even when several batches take most of their timeout.
+// Individual calls still pass through the server-wide authorization limit.
+const renewalWorkers = 8
+
 func (s *Server) renew(app *application) {
 	defer s.done.Done()
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	go func() {
+	work := make(chan []renewal, renewalWorkers)
+	finished := make(chan struct{}, renewalWorkers)
+	var workers sync.WaitGroup
+	for range renewalWorkers {
+		workers.Go(func() { s.renewWorker(ctx, app, work, finished) })
+	}
+	defer func() {
+		cancel()
+		workers.Wait()
+	}()
+	active := 0
+	for {
 		select {
 		case <-s.stop:
-			cancel()
-		case <-ctx.Done():
+			return
+		case <-app.wake:
+		case <-finished:
+			active--
 		}
-	}()
-	for {
+		for active < renewalWorkers {
+			batch := s.due(app, time.Now())
+			if len(batch) == 0 {
+				break
+			}
+			// The dispatcher reserves at most one batch per worker.
+			// A batch stays active until its completion is read.
+			work <- batch
+			active++
+		}
+	}
+}
+
+func (s *Server) renewWorker(ctx context.Context, app *application, work <-chan []renewal, finished chan<- struct{}) {
+	for ctx.Err() == nil {
 		select {
 		case <-ctx.Done():
 			return
-		case <-app.wake:
-		}
-		for ctx.Err() == nil {
-			work := s.due(app, time.Now())
-			if len(work) == 0 {
-				break
-			}
-			requests := make([]AccessRequest, len(work))
-			for i, take := range work {
+		case batch := <-work:
+			requests := make([]AccessRequest, len(batch))
+			for i, take := range batch {
 				requests[i] = take.request
 			}
 			start, decisions, err := s.authorize(ctx, app, requests)
-			s.finishRenewal(work, start, decisions, err)
+			s.finishRenewal(batch, start, decisions, err)
+			finished <- struct{}{}
 		}
 	}
 }
@@ -334,30 +363,38 @@ func (s *Server) finishRenewal(work []renewal, start time.Time, decisions []Acce
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for i, take := range work {
-		sub := take.sub
-		sub.refreshing = false
-		if sub.closed || take.version != sub.version {
-			continue
+		var decision AccessDecision
+		if err == nil {
+			decision = decisions[i]
 		}
-		now := time.Now()
-		if !now.Before(sub.deadline) {
-			s.remove(sub)
-			continue
-		}
-		if err != nil || decisions[i].Unavailable || decisions[i].Generation < sub.minGeneration {
-			s.pauseForRetry(sub, now)
-			continue
-		}
-		decision := decisions[i]
-		switch {
-		case !decision.Allowed:
-			s.remove(sub)
-		case s.validChannelGrant(decision, sub.minGeneration, start):
-			s.setGrant(sub, start, decision)
-		default:
-			s.pauseForRetry(sub, now)
-		}
+		s.applyRenewal(take, start, decision, err)
 	}
+}
+
+// applyRenewal applies a result with the server mutex held.
+func (s *Server) applyRenewal(take renewal, start time.Time, decision AccessDecision, err error) bool {
+	sub := take.sub
+	sub.refreshing = false
+	if sub.closed || take.version != sub.version {
+		return false
+	}
+	now := time.Now()
+	if !now.Before(sub.deadline) {
+		s.remove(sub)
+		return false
+	}
+	switch {
+	case err != nil || decision.Unavailable || decision.Generation < sub.minGeneration:
+		s.pauseForRetry(sub, now)
+	case !decision.Allowed:
+		s.remove(sub)
+	case s.validChannelGrant(decision, sub.minGeneration, start):
+		s.setGrant(sub, start, decision)
+		return true
+	default:
+		s.pauseForRetry(sub, now)
+	}
+	return false
 }
 
 func (s *Server) pauseForRetry(sub *subscription, now time.Time) {
@@ -368,33 +405,126 @@ func (s *Server) pauseForRetry(sub *subscription, now time.Time) {
 	sub.refreshAt = now.Add(max(s.cfg.RefreshInterval, 250*time.Millisecond))
 }
 
-func (s *Server) validateEventBatch(ctx context.Context, app *application, work []renewal) error {
-	req := make([]AccessRequest, len(work))
-	event := *work[0].request.Event
-	for i, take := range work {
-		req[i] = take.request
-		req[i].Event = &event
+type eventRenewal struct {
+	channel renewal
+	event   AccessDecision
+}
+
+func (s *Server) validateEventBatch(ctx context.Context, app *application, event Event, work []eventCandidate) error {
+	// The callback receives its own copy; it cannot modify the publication
+	// data that will be sent to clients.
+	authorityEvent := event
+	pending, req := s.eventRequests(work, &authorityEvent)
+	if len(req) == 0 {
+		return nil
 	}
 	start, decisions, err := s.authorize(ctx, app, req)
 	if err != nil {
 		return err
 	}
+	checks := s.applyEventDecisions(app, event, start, pending, decisions)
+	if len(checks) == 0 {
+		return nil
+	}
+	return s.renewForEvent(ctx, app, event, start, checks)
+}
+
+func (s *Server) applyEventDecisions(
+	app *application, event Event, start time.Time, pending []eventCandidate, decisions []AccessDecision,
+) []eventRenewal {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil
+	}
+	frames := make(map[string][]byte)
+	var checks []eventRenewal
+	for i, take := range pending {
+		sub := take.sub
+		decision := decisions[i]
+		now := time.Now()
+		if sub.version != take.version || !sub.canDeliver(now) || decision.Unavailable {
+			continue
+		}
+		if decision.Generation > sub.generation {
+			// An event lookup can see a newer policy before its invalidation
+			// reaches the gateway. Renew the channel at that generation.
+			sub.scheduleAuthorization(decision.Generation, now)
+			if sub.refreshing || !validGrant(decision, sub.minGeneration, start) {
+				notify(app.wake)
+				continue
+			}
+			sub.refreshing = true
+			checks = append(checks, eventRenewal{
+				channel: renewal{sub: sub, version: sub.version, request: sub.request(nil)},
+				event:   decision,
+			})
+			continue
+		}
+		s.queueApprovedEvent(sub, event, start, decision, frames)
+	}
+	return checks
+}
+
+func (s *Server) renewForEvent(
+	ctx context.Context, app *application, event Event, eventStart time.Time, checks []eventRenewal,
+) error {
+	requests := make([]AccessRequest, len(checks))
+	for i, check := range checks {
+		requests[i] = check.channel.request
+	}
+	start, decisions, err := s.authorize(ctx, app, requests)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return ErrUnavailable
 	}
-	for i, take := range work {
-		sub := take.sub
-		decision := decisions[i]
-		if sub.version != take.version || !sub.canDeliver(time.Now()) ||
-			!validGrant(decision, max(sub.generation, sub.minGeneration), start) {
-			continue
+	frames := make(map[string][]byte)
+	for i, check := range checks {
+		var decision AccessDecision
+		if err == nil {
+			decision = decisions[i]
 		}
-		s.enqueue(sub.socket, frame{
-			payload: take.payload, sub: sub, disclose: true, business: true,
-			eventVersion: take.version, eventUntil: start.Add(decision.TTL),
-		})
+		if s.applyRenewal(check.channel, start, decision, err) {
+			s.queueApprovedEvent(check.channel.sub, event, eventStart, check.event, frames)
+		}
 	}
-	return nil
+	return err
+}
+
+func (s *Server) queueApprovedEvent(
+	sub *subscription, event Event, start time.Time, decision AccessDecision, frames map[string][]byte,
+) {
+	if decision.Generation != sub.generation || !sub.canDeliver(time.Now()) ||
+		!validGrant(decision, sub.minGeneration, start) {
+		return
+	}
+	payload := frames[sub.name]
+	if payload == nil {
+		payload = encode(event.Name, sub.name, event.Data)
+		frames[sub.name] = payload
+	}
+	s.enqueue(sub.socket, frame{
+		payload: payload, sub: sub, disclose: true, business: true,
+		eventVersion: sub.version, eventUntil: start.Add(decision.TTL),
+	})
+}
+
+func (s *Server) eventRequests(work []eventCandidate, event *Event) ([]eventCandidate, []AccessRequest) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, nil
+	}
+	pending := make([]eventCandidate, 0, len(work))
+	requests := make([]AccessRequest, 0, len(work))
+	now := time.Now()
+	for _, take := range work {
+		sub := take.sub
+		if sub.version == take.version && sub.canDeliver(now) {
+			pending = append(pending, take)
+			requests = append(requests, sub.request(event))
+		}
+	}
+	return pending, requests
 }

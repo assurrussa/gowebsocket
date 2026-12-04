@@ -73,7 +73,9 @@ type AccessRequest struct {
 // AccessDecision grants one request for at most TTL measured from the
 // caller's start time. TTL is nanoseconds in JSON. The server reserves one
 // maintenance interval from a channel lease for timely presence cleanup. A
-// transient per-request failure is Unavailable.
+// transient per-request failure is Unavailable. Event and channel decisions
+// use the same policy generation. A newer event decision triggers a channel
+// renewal.
 type AccessDecision struct {
 	Allowed     bool          `json:"allowed"`
 	Unavailable bool          `json:"unavailable,omitempty"`
@@ -111,18 +113,19 @@ type Invalidation struct {
 
 // Server serves the Pusher protocol. It owns all active subscriptions.
 type Server struct {
-	cfg           Config
-	upgrader      ws.Upgrader
-	mu            sync.Mutex
-	byID          map[string]*application
-	byKey         map[string]*application
-	users         int
-	pending       int
-	closed        bool
-	stop          chan struct{}
-	stopped       chan struct{}
-	done          sync.WaitGroup
-	authorization chan struct{}
+	cfg                Config
+	upgrader           ws.Upgrader
+	mu                 sync.Mutex
+	byID               map[string]*application
+	byKey              map[string]*application
+	users              int
+	pending            int
+	closed             bool
+	stop               chan struct{}
+	stopped            chan struct{}
+	done               sync.WaitGroup
+	authorization      chan struct{}
+	policyPublications int
 }
 
 type application struct {

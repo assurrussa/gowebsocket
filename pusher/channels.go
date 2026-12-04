@@ -133,7 +133,7 @@ func (s *Server) duplicate(sub *subscription, userID string) error {
 	if sub.userID != userID || !sub.canDeliver(time.Now()) {
 		return ErrUnavailable
 	}
-	return s.ack(sub)
+	return s.ack(sub, false)
 }
 
 func (s *Server) join(sub *subscription) error {
@@ -149,7 +149,7 @@ func (s *Server) join(sub *subscription) error {
 	if newMember && len(topic.members) >= maxPresenceMembers {
 		return ErrInvalid
 	}
-	if err := s.ack(sub); err != nil {
+	if err := s.ack(sub, true); err != nil {
 		return err
 	}
 	app.channels[sub.name] = topic
@@ -169,7 +169,7 @@ func (s *Server) join(sub *subscription) error {
 	return nil
 }
 
-func (s *Server) ack(sub *subscription) error {
+func (s *Server) ack(sub *subscription, required bool) error {
 	data := map[string]any{}
 	if sub.userID != "" {
 		now := time.Now()
@@ -193,12 +193,17 @@ func (s *Server) ack(sub *subscription) error {
 		data["presence"] = map[string]any{"ids": ids, "hash": hash, "count": len(ids)}
 	}
 	payload := encodeJSON(eventSubscribed, sub.name, data)
+	// A duplicate subscribe has already been acknowledged. It can skip a
+	// redundant confirmation rather than evict a live subscription.
+	if !required && (s.subscriptionQueueFull(sub, len(payload)) || s.socketQueueFull(sub.socket, len(payload))) {
+		return nil
+	}
 	if len(payload) == 0 || len(payload) > s.cfg.MaxQueuedBytes {
 		return ErrInvalid
 	}
 	s.enqueue(sub.socket, frame{payload: payload, sub: sub, disclose: true})
 	if sub.overflow {
-		return ErrUnavailable
+		return errRetrySubscription
 	}
 	return nil
 }

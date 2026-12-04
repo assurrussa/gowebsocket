@@ -19,7 +19,11 @@ import (
 	"unicode/utf8"
 )
 
-const authTimeTolerance = 600
+const (
+	authTimeTolerance               = 600
+	maxPolicyPublicationRecipients  = 10000
+	maxConcurrentPolicyPublications = 8
+)
 
 func validAppValue(value string) bool {
 	return validName(value, "_-", 128)
@@ -165,8 +169,10 @@ func verifyPublication(app App, query url.Values, path string, body []byte, unix
 }
 
 // Publish schedules one event for the selected channels. Channels and the
-// optional socket exclusion belong to appID. A publication is best effort:
-// recipient denial, unavailability or bounded queue overflow may drop delivery.
+// optional socket exclusion belong to appID. At most 10,000 subscriptions may
+// require an event decision for one publication. At most eight such publications
+// may hold an audience snapshot across the server. An admission failure returns
+// ErrUnavailable before enqueue. Once admitted, individual delivery is best effort.
 func (s *Server) Publish(ctx context.Context, appID string, channels []string, event Event, exceptSocket string) error {
 	app := s.byID[appID]
 	if app == nil || !s.validPublication(channels, event, exceptSocket) {
@@ -175,19 +181,19 @@ func (s *Server) Publish(ctx context.Context, appID string, channels []string, e
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return ErrUnavailable
+	pending, hasPolicy, err := s.admitPublication(app, channels, event, exceptSocket)
+	if err != nil {
+		return err
 	}
-	pending := s.queuePublication(app, channels, event, exceptSocket)
-	s.mu.Unlock()
+	if hasPolicy {
+		defer s.releasePolicyPublication()
+	}
 
 	for len(pending) != 0 && ctx.Err() == nil {
 		n := min(len(pending), batchSize)
 		// A failed authorization batch affects its recipients only. The event
 		// may already have been queued for other recipients.
-		_ = s.validateEventBatch(ctx, app, pending[:n])
+		_ = s.validateEventBatch(ctx, app, event, pending[:n])
 		pending = pending[n:]
 	}
 	return nil
@@ -210,32 +216,89 @@ func (s *Server) validPublication(channels []string, event Event, exceptSocket s
 	return true
 }
 
-func (s *Server) queuePublication(app *application, channels []string, event Event, exceptSocket string) []renewal {
-	seen := make(map[string]struct{}, len(channels))
-	var needsPolicy []renewal
-	now := time.Now()
-	for _, name := range channels {
+type publicationChannel struct {
+	name  string
+	topic *channel
+}
+
+type eventCandidate struct {
+	sub     *subscription
+	version uint64
+}
+
+// Discover the size of the policy audience and reserve space for it before
+// enqueueing even the ordinary part of a mixed publication.
+func (s *Server) admitPublication(
+	app *application, names []string, event Event, exceptSocket string,
+) ([]eventCandidate, bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, false, ErrUnavailable
+	}
+	channels := make([]publicationChannel, 0, len(names))
+	seen := make(map[string]struct{}, len(names))
+	for _, name := range names {
 		topic := app.channels[name]
 		if _, duplicate := seen[name]; duplicate || topic == nil {
 			continue
 		}
 		seen[name] = struct{}{}
-		payload := encode(event.Name, name, event.Data)
-		for conn, sub := range topic.subscriptions {
-			if conn.id == exceptSocket || sub.closed || sub.overflow ||
-				(!sub.deadline.IsZero() && !now.Before(sub.deadline)) {
+		channels = append(channels, publicationChannel{name: name, topic: topic})
+	}
+
+	now := time.Now()
+	count := 0
+	if app.settings.Protected {
+		for _, ch := range channels {
+			for conn, sub := range ch.topic.subscriptions {
+				if sub.checkEvent && !sub.paused && publicationEligible(sub, conn.id, exceptSocket, now) {
+					count++
+					if count > maxPolicyPublicationRecipients || s.policyPublications >= maxConcurrentPolicyPublications {
+						return nil, false, ErrUnavailable
+					}
+				}
+			}
+		}
+	}
+	if count > 0 {
+		s.policyPublications++
+	}
+	return s.queuePublication(channels, event, exceptSocket, now, count), count > 0, nil
+}
+
+func (s *Server) releasePolicyPublication() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.policyPublications--
+}
+
+func (s *Server) queuePublication(
+	channels []publicationChannel, event Event, exceptSocket string, now time.Time, count int,
+) []eventCandidate {
+	pending := make([]eventCandidate, 0, count)
+	for _, ch := range channels {
+		var payload []byte
+		for conn, sub := range ch.topic.subscriptions {
+			if !publicationEligible(sub, conn.id, exceptSocket, now) {
 				continue
 			}
 			if sub.checkEvent {
 				if !sub.paused {
-					needsPolicy = append(needsPolicy, renewal{
-						sub: sub, version: sub.version, request: sub.request(&event), payload: payload,
-					})
+					pending = append(pending, eventCandidate{sub: sub, version: sub.version})
 				}
 				continue
+			}
+			if payload == nil {
+				payload = encode(event.Name, ch.name, event.Data)
 			}
 			s.enqueue(conn, frame{payload: payload, sub: sub, disclose: true, business: true})
 		}
 	}
-	return needsPolicy
+	return pending
+}
+
+func publicationEligible(sub *subscription, socketID, exceptSocket string, now time.Time) bool {
+	return socketID != exceptSocket && !sub.closed && !sub.overflow &&
+		(sub.deadline.IsZero() || now.Before(sub.deadline))
 }
