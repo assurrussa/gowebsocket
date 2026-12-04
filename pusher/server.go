@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"sync"
 	"time"
@@ -18,7 +19,7 @@ const (
 	defaultActivity         = 30 * time.Second
 	defaultRefresh          = 100 * time.Millisecond
 	defaultAuthorizeTimeout = 2 * time.Second
-	bindingTTL              = 30 * time.Second
+	bindingGrace            = 30 * time.Second
 	batchSize               = 128
 	maxAudienceSize         = 100
 	maxNameBytes            = 200
@@ -219,6 +220,9 @@ func validateConfig(cfg *Config) error {
 	}
 	if cfg.ActivityTimeout < time.Second || cfg.MaxEventBytes >= cfg.MaxQueuedBytes {
 		return fmt.Errorf("%w: activity timeout or event limit", ErrInvalid)
+	}
+	if cfg.AuthorizeTimeout > (math.MaxInt64-bindingGrace)/time.Duration(cfg.MaxChannelsPerConnection) {
+		return fmt.Errorf("%w: channel limit and authorization timeout exceed the binding lifetime range", ErrInvalid)
 	}
 	greetingSize := len(connectionEstablishedFrame(longestSocketID, cfg.ActivityTimeout))
 	if cfg.MaxQueuedBytes < greetingSize {

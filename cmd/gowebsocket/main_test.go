@@ -5,7 +5,29 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/assurrussa/gowebsocket/pusher/control"
 )
+
+func TestBuildKeepsEventLimitWithinHTTPAuthorizationBudget(t *testing.T) {
+	t.Parallel()
+	app := appConfig{
+		ID: "app", Key: "key", Secret: "secret",
+		ControlToken: strings.Repeat("c", 32), AuthorizerToken: strings.Repeat("a", 32),
+		AuthorizerOrigin: "http://127.0.0.1:8082",
+	}
+	cfg := config{Apps: []appConfig{app}, MaxEventBytes: control.MaxEventDataBytes}
+	_, _, err := cfg.build()
+	require.NoError(t, err)
+
+	cfg.MaxEventBytes++
+	_, _, err = cfg.build()
+	require.ErrorContains(t, err, "maxEventBytes must be at most")
+
+	cfg.Apps = []appConfig{{ID: app.ID, Key: app.Key, Secret: app.Secret}}
+	_, _, err = cfg.build()
+	require.NoError(t, err)
+}
 
 func TestBuildIsolatesCredentialsAcrossAppsAndRoles(t *testing.T) {
 	t.Parallel()

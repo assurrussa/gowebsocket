@@ -32,9 +32,10 @@ func newPolicyTestServer(
 			MaxQueuedBytes:    1 << 20,
 			MaxEventBytes:     64 << 10,
 		},
-		byID:          make(map[string]*application),
-		byKey:         make(map[string]*application),
-		authorization: make(chan struct{}, 32),
+		byID:               make(map[string]*application),
+		byKey:              make(map[string]*application),
+		authorization:      make(chan struct{}, 32),
+		publicationContext: context.Background(),
 	}
 	require.NoError(t, s.addApp(App{
 		ID: reviewApp, Key: reviewKey, Secret: reviewSecret, Protected: true, Authorize: authorizer,

@@ -42,6 +42,9 @@ control address, set `control.certFile` and `control.keyFile`. Use these same
 fields under `public` when the public listener terminates TLS directly. Keep
 the service listener reachable only from authorized application instances.
 The authorizer origin accepts HTTPS or loopback HTTP.
+With HTTP authorization enabled, `maxEventBytes` can be at most 174762 bytes.
+This leaves room in the 2 MiB authorization request for a full recipient batch
+and JSON escaping.
 
 Use the Go package `pusher/control` to serve or call the service endpoints.
 The existing Laravel channel authorization response is still sent to Echo

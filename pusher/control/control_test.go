@@ -24,6 +24,34 @@ const (
 	tokenTwo = "example-test-only-token-for-app-two"
 )
 
+func TestGatewayEventDataLimitFitsFullAuthorizationBatch(t *testing.T) {
+	t.Parallel()
+	// Use the gateway's longest IDs and fields that expand when JSON encoded.
+	appID := strings.Repeat("a", 128)
+	event := &pusher.Event{Name: strings.Repeat("<", 200), Data: strings.Repeat("<", control.MaxEventDataBytes)}
+	request := pusher.AccessRequest{
+		AppID: appID, SocketID: "4294967295.4294967295", Channel: "presence-" + strings.Repeat("c", 191),
+		Principal: strings.Repeat("<", 512), SessionRef: strings.Repeat("<", 512),
+		PresenceUserID: strings.Repeat("<", 128), MinGeneration: ^uint64(0), Event: event,
+	}
+	requests := make([]pusher.AccessRequest, control.MaxBatch)
+	for i := range requests {
+		requests[i] = request
+	}
+	authorize := func(_ context.Context, batch []pusher.AccessRequest) ([]pusher.AccessDecision, error) {
+		return make([]pusher.AccessDecision, len(batch)), nil
+	}
+	handler, err := control.NewAuthorizationHandler(appID, tokenOne, authorize)
+	require.NoError(t, err)
+	server := httptest.NewServer(handler)
+	defer server.Close()
+	client, err := control.NewClient(server.URL, appID, tokenOne)
+	require.NoError(t, err)
+	decisions, err := client.Authorize(t.Context(), requests)
+	require.NoError(t, err)
+	require.Len(t, decisions, control.MaxBatch)
+}
+
 func TestInvalidationWaitsForACommittedWrite(t *testing.T) {
 	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

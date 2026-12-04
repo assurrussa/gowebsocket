@@ -22,6 +22,10 @@ const (
 	Prefix = "/_gowebsocket/v1"
 	// MaxBatch is the maximum number of subscription checks in one request.
 	MaxBatch = 128
+	// MaxEventDataBytes is a safe Pusher MaxEventBytes when using HTTP authorization.
+	// Reserve half the request for the largest gateway batch envelope. JSON can
+	// expand each byte of event data to six bytes.
+	MaxEventDataBytes = maxRequestBytes / 2 / 6
 
 	maxRequestBytes  = 2 << 20
 	maxResponseBytes = 64 << 10

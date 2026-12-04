@@ -190,7 +190,8 @@ func verifyPublication(app App, query url.Values, path string, body []byte, unix
 // may hold an audience snapshot across the server. An admission failure returns
 // ErrUnavailable before enqueue. An invalid message, including a frame that
 // exceeds the queue byte limit, returns ErrInvalid. Once admitted, individual
-// delivery is best effort.
+// delivery is best effort. Publish waits for the event policy checks it admits.
+// Those checks stop when ctx is canceled or the server shuts down.
 func (s *Server) Publish(ctx context.Context, appID string, channels []string, event Event, exceptSocket string) error {
 	return s.publish(ctx, appID, channels, event, exceptSocket, false)
 }
@@ -209,22 +210,25 @@ func (s *Server) publish(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	pending, err := s.admitPublication(app, channels, encoded, exceptSocket, background)
+	pending, err := s.admitPublication(app, channels, encoded, exceptSocket)
 	if err != nil || len(pending) == 0 {
 		return err
 	}
 	if background {
-		go func() {
-			defer s.done.Done()
-			s.deliverPublication(s.publicationContext, app, event, pending)
-		}()
-	} else {
-		s.deliverPublication(ctx, app, event, pending)
+		//nolint:contextcheck // HTTP admission transfers publication ownership to the server.
+		go s.deliverPublication(s.publicationContext, app, event, pending)
+		return nil
 	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stop := context.AfterFunc(s.publicationContext, cancel) //nolint:contextcheck // Also cancel on server shutdown.
+	defer stop()
+	s.deliverPublication(ctx, app, event, pending)
 	return nil
 }
 
 func (s *Server) deliverPublication(ctx context.Context, app *application, event Event, pending []eventCandidate) {
+	defer s.done.Done()
 	defer s.releasePolicyPublication()
 	for len(pending) != 0 && ctx.Err() == nil {
 		n := min(len(pending), batchSize)
@@ -312,7 +316,7 @@ func (f frame) policyStale(now time.Time) bool {
 // Discover the size of the policy audience and reserve space for it before
 // enqueueing even the ordinary part of a mixed publication.
 func (s *Server) admitPublication(
-	app *application, names []string, encoded encodedPublication, exceptSocket string, background bool,
+	app *application, names []string, encoded encodedPublication, exceptSocket string,
 ) ([]eventCandidate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -347,10 +351,8 @@ func (s *Server) admitPublication(
 	pending := s.queuePublication(channels, encoded, exceptSocket, now, count)
 	if len(pending) > 0 {
 		s.policyPublications++
-		if background {
-			// Shutdown seals admission before waiting on this reservation.
-			s.done.Add(1)
-		}
+		// Shutdown seals admission before waiting on this reservation.
+		s.done.Add(1)
 	}
 	return pending, nil
 }

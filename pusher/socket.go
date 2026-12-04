@@ -162,19 +162,20 @@ func (s *Server) serveSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	wsConn.SetReadLimit(maxCommandBytes)
-	if err := conn.extendPongDeadline(); err != nil {
+	if err := conn.extendReadDeadline(); err != nil {
 		s.closeSocket(conn)
 		return
 	}
-	wsConn.SetPongHandler(func(string) error { return conn.extendPongDeadline() })
+	wsConn.SetPongHandler(func(string) error { return conn.extendReadDeadline() })
 	writerDone := make(chan struct{})
 	go func() {
 		defer close(writerDone)
 		defer stop()
 		conn.writeLoop(ctx)
 	}()
-	conn.readLoop(ctx)
-	stop()
+	if !conn.readLoop(ctx) {
+		stop()
+	}
 	<-writerDone
 	s.closeSocket(conn)
 }
@@ -248,39 +249,41 @@ func (s *Server) closeSocket(conn *socket) {
 	s.users--
 }
 
-func (c *socket) extendPongDeadline() error {
+func (c *socket) extendReadDeadline() error {
 	return c.ws.SetReadDeadline(time.Now().Add(2 * c.server.cfg.ActivityTimeout))
 }
 
-func (c *socket) readLoop(ctx context.Context) {
+// readLoop reports whether the writer owns closing the socket for retry.
+func (c *socket) readLoop(ctx context.Context) (retry bool) {
 	for ctx.Err() == nil {
 		kind, r, err := c.ws.NextReader()
 		if err != nil || kind != ws.TextMessage {
-			return
+			return false
 		}
 		input, err := io.ReadAll(io.LimitReader(r, maxCommandBytes+1))
 		if err != nil || len(input) > maxCommandBytes {
-			return
+			return false
 		}
 		var message command
 		if json.Unmarshal(input, &message) != nil {
-			return
+			return false
 		}
 		if !c.handle(ctx, message) {
-			// Stock Echo stays pending after a server-side subscription error.
-			// This code makes it reconnect with backoff and obtain a fresh grant.
-			c.closeForRetry("subscription temporarily unavailable")
-			return
+			return true
+		}
+		// Commands also prove liveness. A burst of subscriptions can keep
+		// pongs behind authorization work in the reader.
+		if err := c.extendReadDeadline(); err != nil {
+			return false
 		}
 	}
+	return false
 }
 
 func (c *socket) handle(ctx context.Context, message command) bool {
 	switch message.Event {
 	case "pusher:ping":
 		c.reply("pusher:pong", "", "{}")
-	case "pusher:pong":
-		_ = c.extendPongDeadline()
 	case "pusher:subscribe", "pusher:unsubscribe":
 		var params channelCommand
 		if json.Unmarshal(message.Data, &params) != nil || !validChannel(params.Channel) {
@@ -290,6 +293,11 @@ func (c *socket) handle(ctx context.Context, message command) bool {
 		if message.Event == "pusher:subscribe" {
 			if err := c.server.subscribe(ctx, c, params); err != nil {
 				if errors.Is(err, errRetrySubscription) {
+					// Fence delivery before the writer sends the retry close.
+					// Echo can then reconnect and request fresh grants.
+					c.server.mu.Lock()
+					c.requestRetry()
+					c.server.mu.Unlock()
 					return false
 				}
 				c.badSubscription(params.Channel, "Subscription refused")

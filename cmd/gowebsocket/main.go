@@ -154,6 +154,11 @@ func (cfg config) build() (pusher.Config, map[string]string, error) {
 		}
 		server.Apps = append(server.Apps, app)
 	}
+	if len(tokens) > 0 && cfg.MaxEventBytes > control.MaxEventDataBytes {
+		return pusher.Config{}, nil, fmt.Errorf(
+			"gowebsocket: maxEventBytes must be at most %d with HTTP authorization", control.MaxEventDataBytes,
+		)
+	}
 	return server, tokens, nil
 }
 

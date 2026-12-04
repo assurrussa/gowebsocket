@@ -49,7 +49,10 @@ func (s *Server) Register(binding Binding) error {
 		return ErrInvalid
 	}
 	c.principal, c.sessionRef = binding.Principal, binding.SessionRef
-	c.bindings[binding.Channel] = registration{binding: binding, expiry: time.Now().Add(bindingTTL)}
+	// Echo can acquire all bindings together even though the socket processes
+	// subscribe commands in order. Keep them long enough for that queue.
+	lifetime := bindingGrace + time.Duration(s.cfg.MaxChannelsPerConnection)*s.cfg.AuthorizeTimeout
+	c.bindings[binding.Channel] = registration{binding: binding, expiry: time.Now().Add(lifetime)}
 	return nil
 }
 

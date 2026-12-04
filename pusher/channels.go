@@ -203,9 +203,10 @@ func (s *Server) prunePresence(topic *channel, now time.Time) {
 }
 
 func (s *Server) ack(sub *subscription, required bool) error {
-	data := map[string]any{}
+	var payload []byte
+	var info map[string]any
 	if sub.userID != "" {
-		info := sub.info
+		info = sub.info
 		if member := sub.topic.members[sub.userID]; member != nil {
 			info = member.info
 		}
@@ -218,13 +219,20 @@ func (s *Server) ack(sub *subscription, required bool) error {
 			ids = append(ids, id)
 		}
 		sort.Strings(ids)
-		data["presence"] = map[string]any{"ids": ids, "hash": hash, "count": len(ids)}
+		payload = presenceAck(sub.name, ids, hash)
+	} else {
+		payload = encode(eventSubscribed, sub.name, "{}")
 	}
-	payload := encodeJSON(eventSubscribed, sub.name, data)
 	// A duplicate subscribe has already been acknowledged. It can skip a
 	// redundant confirmation rather than evict a live subscription.
 	if !required && (s.subscriptionQueueFull(sub, len(payload)) || s.socketQueueFull(sub.socket, len(payload))) {
 		return nil
+	}
+	if len(payload) > s.cfg.MaxQueuedBytes && sub.userID != "" {
+		own := presenceAck(sub.name, []string{sub.userID}, map[string]any{sub.userID: info})
+		if len(own) > 0 && len(own) <= s.cfg.MaxQueuedBytes {
+			return errRetrySubscription
+		}
 	}
 	if len(payload) == 0 || len(payload) > s.cfg.MaxQueuedBytes {
 		return ErrInvalid
@@ -233,6 +241,12 @@ func (s *Server) ack(sub *subscription, required bool) error {
 		return errRetrySubscription
 	}
 	return nil
+}
+
+func presenceAck(name string, ids []string, members map[string]any) []byte {
+	return encodeJSON(eventSubscribed, name, map[string]any{
+		"presence": map[string]any{"ids": ids, "hash": members, "count": len(ids)},
+	})
 }
 
 func (s *Server) remove(sub *subscription) {
