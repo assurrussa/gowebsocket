@@ -8,6 +8,25 @@ Requires **Go 1.27.0+**; the development toolchain remains **Go 1.27.1**.
 This is not a durable broker, an authentication system or a distributed socket
 cluster. There is no offline delivery, acknowledgement, replay or deduplication.
 
+## Laravel Echo and Pusher channels
+
+Use [package `pusher`](pusher) to embed a Pusher v7 server in a Go application.
+Use [the `gowebsocket` command](cmd/gowebsocket) to run it as a separate process.
+Laravel Go publishes through its Reverb driver and Echo connects to the
+server address you configure. The supported profile is public, private and
+presence channels, with signed publication and source socket exclusion.
+The UUID API below remains available for applications with their own clients.
+
+An app can opt into protected subscriptions using the [control API](cmd/gowebsocket/README.md).
+The server owns subscriptions and checks authorization before delivery. A
+revoked channel stops receiving frames on the server, including in a quiet
+presence channel. Stock Echo retains its local channel state until it
+subscribes again or reconnects. Cache channels, encrypted channels, whispers
+and multi-node channel distribution are outside this compatibility profile.
+
+Use the [capacity runner](examples/capacity) to measure both cached channel
+permissions and batched event policies with a local standalone server.
+
 ## Run a complete example
 
 Fiber v3:

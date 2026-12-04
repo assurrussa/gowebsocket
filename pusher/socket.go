@@ -1,0 +1,320 @@
+package pusher
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/binary"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	ws "github.com/fasthttp/websocket"
+)
+
+const (
+	writeTimeout    = 2 * time.Second
+	maxCommandBytes = 16 << 10
+	eventSubscribed = "pusher_internal:subscription_succeeded"
+	eventError      = "pusher:error"
+	privatePrefix   = "private-"
+	presencePrefix  = "presence-"
+)
+
+type socket struct {
+	server     *Server
+	app        *application
+	id         string
+	principal  string
+	sessionRef string
+	ws         *ws.Conn
+	stop       context.CancelFunc
+	wake       chan struct{}
+	subs       map[string]*subscription
+	bindings   map[string]registration
+	queue      []frame
+	bytes      int
+	closed     bool
+}
+
+type subscription struct {
+	socket         *socket
+	topic          *channel
+	name           string
+	userID         string
+	info           map[string]any
+	binding        Binding
+	generation     uint64
+	minGeneration  uint64
+	version        uint64
+	deadline       time.Time
+	refreshAt      time.Time
+	paused         bool
+	refreshing     bool
+	overflow       bool
+	checkEvent     bool
+	closed         bool
+	queuedBytes    int
+	queuedMessages int
+}
+
+type registration struct {
+	binding Binding
+	expiry  time.Time
+}
+
+type frame struct {
+	payload []byte
+	sub     *subscription
+	// disclose marks payloads that must pass the final authorization gate.
+	disclose     bool
+	business     bool
+	eventVersion uint64
+	eventUntil   time.Time
+}
+
+type wireFrame struct {
+	Event   string `json:"event"`
+	Channel string `json:"channel,omitempty"`
+	Data    string `json:"data"`
+}
+
+type command struct {
+	Event string          `json:"event"`
+	Data  json.RawMessage `json:"data"`
+}
+
+type channelCommand struct {
+	Channel     string `json:"channel"`
+	Auth        string `json:"auth"`
+	ChannelData string `json:"channel_data"` //nolint:tagliatelle // Pusher wire name.
+}
+
+func encode(event, name, data string) []byte {
+	result, _ := json.Marshal(wireFrame{Event: event, Channel: name, Data: data}) //nolint:errchkjson // All fields are strings.
+	return result
+}
+
+func encodeJSON(event, name string, data map[string]any) []byte {
+	result, err := json.Marshal(data)
+	if err != nil {
+		return nil
+	}
+	return encode(event, name, string(result))
+}
+
+func socketID() (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return strconv.FormatUint(uint64(binary.BigEndian.Uint32(b[:4])), 10) + "." +
+		strconv.FormatUint(uint64(binary.BigEndian.Uint32(b[4:])), 10), nil
+}
+
+func (s *Server) serveSocket(w http.ResponseWriter, r *http.Request) {
+	app := s.byKey[strings.TrimPrefix(r.URL.Path, "/app/")]
+	if app == nil {
+		http.NotFound(w, r)
+		return
+	}
+	if !s.reserve() {
+		http.Error(w, "connection limit reached", http.StatusServiceUnavailable)
+		return
+	}
+	defer s.done.Done()
+
+	wsConn, err := s.upgrader.Upgrade(w, r, nil)
+	if err != nil {
+		s.releasePending()
+		return
+	}
+	defer func() { _ = wsConn.Close() }()
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+	stop := func() {
+		cancel()
+		_ = wsConn.Close()
+	}
+	conn := s.openSocket(app, wsConn, stop)
+	if conn == nil {
+		return
+	}
+
+	wsConn.SetReadLimit(maxCommandBytes)
+	if err := conn.extendPongDeadline(); err != nil {
+		s.closeSocket(conn)
+		return
+	}
+	wsConn.SetPongHandler(func(string) error { return conn.extendPongDeadline() })
+	writerDone := make(chan struct{})
+	go func() {
+		defer close(writerDone)
+		defer stop()
+		conn.writeLoop(ctx)
+	}()
+	conn.readLoop(ctx)
+	stop()
+	<-writerDone
+	s.closeSocket(conn)
+}
+
+func (s *Server) reserve() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.users+s.pending >= s.cfg.MaxConnections {
+		return false
+	}
+	s.pending++
+	s.done.Add(1)
+	return true
+}
+
+func (s *Server) releasePending() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending--
+}
+
+func (s *Server) openSocket(app *application, wsConn *ws.Conn, stop context.CancelFunc) *socket {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.pending--
+	if s.closed {
+		return nil
+	}
+	id, err := socketID()
+	if err != nil || app.sockets[id] != nil {
+		return nil
+	}
+	conn := &socket{
+		server: s, app: app, id: id, ws: wsConn, stop: stop,
+		wake: make(chan struct{}, 1), subs: make(map[string]*subscription), bindings: make(map[string]registration),
+	}
+	s.users++
+	app.sockets[id] = conn
+	handshake := fmt.Sprintf(`{"socket_id":%q,"activity_timeout":%d}`, id, s.cfg.ActivityTimeout/time.Second)
+	s.enqueue(conn, frame{payload: encode("pusher:connection_established", "", handshake)})
+	return conn
+}
+
+func (s *Server) closeSocket(conn *socket) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	conn.closed = true
+	for _, sub := range conn.subs {
+		s.remove(sub)
+	}
+	conn.app.queue.removed(len(conn.queue), conn.bytes)
+	conn.queue = nil
+	conn.bindings = nil
+	delete(conn.app.sockets, conn.id)
+	s.users--
+}
+
+func (c *socket) extendPongDeadline() error {
+	return c.ws.SetReadDeadline(time.Now().Add(2 * c.server.cfg.ActivityTimeout))
+}
+
+func (c *socket) readLoop(ctx context.Context) {
+	for ctx.Err() == nil {
+		kind, r, err := c.ws.NextReader()
+		if err != nil || kind != ws.TextMessage {
+			return
+		}
+		input, err := io.ReadAll(io.LimitReader(r, maxCommandBytes+1))
+		if err != nil || len(input) > maxCommandBytes {
+			return
+		}
+		var message command
+		if json.Unmarshal(input, &message) != nil {
+			return
+		}
+		c.handle(ctx, message)
+	}
+}
+
+func (c *socket) handle(ctx context.Context, message command) {
+	switch message.Event {
+	case "pusher:ping":
+		c.reply("pusher:pong", "", "{}")
+	case "pusher:pong":
+		_ = c.extendPongDeadline()
+	case "pusher:subscribe", "pusher:unsubscribe":
+		var params channelCommand
+		if json.Unmarshal(message.Data, &params) != nil || !validChannel(params.Channel) {
+			c.badSubscription(params.Channel, "Invalid channel")
+			return
+		}
+		if message.Event == "pusher:subscribe" {
+			if err := c.server.subscribe(ctx, c, params); err != nil {
+				c.badSubscription(params.Channel, "Subscription refused")
+			}
+			return
+		}
+		c.server.mu.Lock()
+		if sub := c.subs[params.Channel]; sub != nil {
+			c.server.remove(sub)
+		} else {
+			delete(c.bindings, params.Channel)
+		}
+		c.server.mu.Unlock()
+	}
+}
+
+func (c *socket) reply(kind, name, data string) {
+	c.server.mu.Lock()
+	defer c.server.mu.Unlock()
+	c.server.enqueue(c, frame{payload: encode(kind, name, data)})
+}
+
+func (c *socket) badSubscription(name, message string) {
+	response := fmt.Sprintf(`{"code":4009,"message":%q}`, message)
+	c.reply(eventError, name, response)
+}
+
+func (c *socket) writeLoop(ctx context.Context) {
+	ticker := time.NewTicker(c.server.cfg.ActivityTimeout)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := c.ws.WriteControl(ws.PingMessage, nil, time.Now().Add(writeTimeout)); err != nil {
+				return
+			}
+		case <-c.wake:
+			if err := c.writeFrame(); err != nil {
+				return
+			}
+		}
+	}
+}
+
+func (c *socket) writeFrame() error {
+	f, until, ok := c.server.takeFrame(c)
+	if !ok {
+		return nil
+	}
+	deadline := time.Now().Add(writeTimeout)
+	if !until.IsZero() {
+		deadline = deadlineBefore(deadline, until)
+	}
+	if !time.Now().Before(deadline) {
+		return nil
+	}
+	if err := c.ws.SetWriteDeadline(deadline); err != nil {
+		return err
+	}
+	// Take the authorization gate again immediately before entering the socket
+	// write. A frame already writing is bounded by the deadline above.
+	if !c.server.canWrite(f) {
+		return nil
+	}
+	return c.ws.WriteMessage(ws.TextMessage, f.payload)
+}
