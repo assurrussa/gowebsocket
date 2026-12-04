@@ -3,14 +3,26 @@ package pusher
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
+
+const (
+	maxPresenceMembers  = 100
+	maxPresenceInfo     = 1024
+	maxPresenceIDLength = 128
+)
+
+// A failed initial authorization can be retried with a fresh grant on a new
+// connection. This is distinct from revocation of an established subscription.
+var errRetrySubscription = fmt.Errorf("%w: retry initial subscription", ErrUnavailable)
 
 type presenceData struct {
 	UserID   json.RawMessage `json:"user_id"`   //nolint:tagliatelle // Pusher wire name.
-	UserInfo map[string]any  `json:"user_info"` //nolint:tagliatelle // Pusher wire name.
+	UserInfo json.RawMessage `json:"user_info"` //nolint:tagliatelle // Pusher wire name.
 }
 
 func presence(raw string) (string, map[string]any, error) {
@@ -31,10 +43,14 @@ func presence(raw string) (string, map[string]any, error) {
 			}
 		}
 	}
-	if userID == "" || len(userID) > maxNameBytes {
+	if userID == "" || utf8.RuneCountInString(userID) > maxPresenceIDLength || len(member.UserInfo) > maxPresenceInfo {
 		return "", nil, ErrInvalid
 	}
-	return userID, member.UserInfo, nil
+	var info map[string]any
+	if len(member.UserInfo) > 0 && json.Unmarshal(member.UserInfo, &info) != nil {
+		return "", nil, ErrInvalid
+	}
+	return userID, info, nil
 }
 
 func stringsPresence(name string) bool { return strings.HasPrefix(name, presencePrefix) }
@@ -71,9 +87,9 @@ func (s *Server) subscribe(ctx context.Context, c *socket, params channelCommand
 		return ErrUnavailable
 	}
 	if !c.app.settings.Protected || !isRestricted(sub.name) {
-		s.join(sub)
+		err := s.join(sub)
 		s.mu.Unlock()
-		return nil
+		return err
 	}
 	reg, registered := c.bindings[sub.name]
 	if !registered || !time.Now().Before(reg.expiry) || reg.binding.PresenceUserID != sub.userID {
@@ -94,72 +110,97 @@ func (s *Server) subscribe(ctx context.Context, c *socket, params channelCommand
 	delete(c.app.pendingGrants, sub)
 	// A matching invalidation or replacement registration fences this
 	// response. Notifications for other principals leave it valid.
-	if err != nil || s.closed || c.closed || sub.version != 0 || c.bindings[sub.name] != reg ||
-		!s.validChannelGrant(decisions[0], sub.minGeneration, start) {
-		return ErrUnavailable
+	if err != nil || s.closed || c.closed || sub.version != 0 ||
+		c.bindings[sub.name] != reg || !time.Now().Before(reg.expiry) {
+		return errRetrySubscription
+	}
+	decision := decisions[0]
+	if decision.Unavailable || decision.Generation < sub.minGeneration {
+		return errRetrySubscription
+	}
+	if !decision.Allowed {
+		return ErrInvalid
+	}
+	if !s.validChannelGrant(decision, sub.minGeneration, start) {
+		return errRetrySubscription
 	}
 	delete(c.bindings, sub.name)
-	s.setGrant(sub, start, decisions[0])
-	s.join(sub)
-	return nil
+	s.setGrant(sub, start, decision)
+	return s.join(sub)
 }
 
 func (s *Server) duplicate(sub *subscription, userID string) error {
 	if sub.userID != userID || !sub.canDeliver(time.Now()) {
 		return ErrUnavailable
 	}
-	s.ack(sub)
-	return nil
+	return s.ack(sub)
 }
 
-func (s *Server) join(sub *subscription) {
+func (s *Server) join(sub *subscription) error {
 	app := sub.socket.app
 	topic := app.channels[sub.name]
 	if topic == nil {
 		topic = &channel{
 			subscriptions: make(map[*socket]*subscription), members: make(map[string]*presenceMember),
 		}
-		app.channels[sub.name] = topic
 	}
 	sub.topic = topic
+	newMember := sub.userID != "" && topic.members[sub.userID] == nil
+	if newMember && len(topic.members) >= maxPresenceMembers {
+		return ErrInvalid
+	}
+	if err := s.ack(sub); err != nil {
+		return err
+	}
+	app.channels[sub.name] = topic
 	topic.subscriptions[sub.socket] = sub
 	sub.socket.subs[sub.name] = sub
 	app.index(sub, true)
-	newMember := sub.userID != "" && topic.members[sub.userID] == nil
 	if newMember {
 		topic.members[sub.userID] = &presenceMember{info: sub.info}
 	}
 	if sub.userID != "" {
 		topic.members[sub.userID].count++
 	}
-	s.ack(sub)
 	if newMember {
 		data := map[string]any{"user_id": sub.userID, "user_info": sub.info}
 		s.presenceUpdate(sub, "pusher_internal:member_added", data)
 	}
+	return nil
 }
 
-func (s *Server) ack(sub *subscription) {
+func (s *Server) ack(sub *subscription) error {
 	data := map[string]any{}
 	if sub.userID != "" {
-		ids := make([]string, 0, len(sub.topic.members))
-		hash := make(map[string]any, len(sub.topic.members))
-		// The maintenance worker sweeps on a timer. Exclude expired entries
-		// from a fresh roster even when its next sweep has not run.
+		now := time.Now()
+		info := sub.info
+		if member := sub.topic.members[sub.userID]; member != nil {
+			info = member.info
+		}
+		hash := map[string]any{sub.userID: info}
+		// Expire roster entries at read time while the sweeper delivers
+		// departure notifications to existing observers.
 		for _, member := range sub.topic.subscriptions {
-			if member.canDeliver(time.Now()) || member.paused && time.Now().Before(member.deadline) {
-				if _, exists := hash[member.userID]; !exists {
-					ids = append(ids, member.userID)
-					hash[member.userID] = sub.topic.members[member.userID].info
-				}
+			if member.canDeliver(now) || member.paused && now.Before(member.deadline) {
+				hash[member.userID] = sub.topic.members[member.userID].info
 			}
+		}
+		ids := make([]string, 0, len(hash))
+		for id := range hash {
+			ids = append(ids, id)
 		}
 		sort.Strings(ids)
 		data["presence"] = map[string]any{"ids": ids, "hash": hash, "count": len(ids)}
 	}
-	s.enqueue(sub.socket, frame{
-		payload: encodeJSON(eventSubscribed, sub.name, data), sub: sub, disclose: true,
-	})
+	payload := encodeJSON(eventSubscribed, sub.name, data)
+	if len(payload) == 0 || len(payload) > s.cfg.MaxQueuedBytes {
+		return ErrInvalid
+	}
+	s.enqueue(sub.socket, frame{payload: payload, sub: sub, disclose: true})
+	if sub.overflow {
+		return ErrUnavailable
+	}
+	return nil
 }
 
 func (s *Server) remove(sub *subscription) {
@@ -172,6 +213,7 @@ func (s *Server) remove(sub *subscription) {
 	delete(c.bindings, sub.name)
 	delete(topic.subscriptions, c)
 	c.app.index(sub, false)
+	c.dropSubscriptionFrames(sub)
 	notify(c.wake)
 	if len(topic.subscriptions) == 0 {
 		delete(c.app.channels, sub.name)
@@ -197,20 +239,32 @@ func (s *Server) presenceUpdate(sub *subscription, event string, data map[string
 }
 
 func (s *Server) enqueue(c *socket, f frame) {
-	if c.closed || len(f.payload) == 0 {
+	if c.closed || len(f.payload) == 0 || (f.sub != nil && (f.sub.closed || f.sub.overflow)) {
 		return
 	}
 	size := len(f.payload)
-	if f.sub != nil && (f.sub.queuedMessages >= s.cfg.MaxQueuedMessages ||
-		f.sub.queuedBytes+size > s.cfg.MaxQueuedBytes) {
-		f.sub.overflow = true
-		notify(c.app.maintenance)
+	if s.subscriptionQueueFull(f.sub, size) || s.socketQueueFull(c, size) {
+		now := time.Now()
+		c.purgeFrames(func(queued frame) bool { return queued.sub != nil && queued.stale(now) })
+	}
+	if s.subscriptionQueueFull(f.sub, size) {
+		c.overflowSubscription(f.sub)
 		return
 	}
-	if len(c.queue) >= s.cfg.MaxQueuedMessages || c.bytes+size > s.cfg.MaxQueuedBytes {
+	// A paused subscription can keep its frames until it runs out of space.
+	// Those frames must not force an otherwise healthy channel to overflow.
+	if f.sub == nil || !f.sub.paused {
+		for s.socketQueueFull(c, size) {
+			paused := c.queuedPausedSubscription()
+			if paused == nil {
+				break
+			}
+			c.overflowSubscription(paused)
+		}
+	}
+	if s.socketQueueFull(c, size) {
 		if f.sub != nil {
-			f.sub.overflow = true
-			notify(c.app.maintenance)
+			c.overflowSubscription(f.sub)
 		} else {
 			c.stop()
 		}
@@ -224,6 +278,47 @@ func (s *Server) enqueue(c *socket, f frame) {
 	c.bytes += size
 	c.app.queue.added(size)
 	notify(c.wake)
+}
+
+func (s *Server) subscriptionQueueFull(sub *subscription, size int) bool {
+	return sub != nil && (sub.queuedMessages >= s.cfg.MaxQueuedMessages ||
+		size > s.cfg.MaxQueuedBytes-sub.queuedBytes)
+}
+
+func (s *Server) socketQueueFull(c *socket, size int) bool {
+	return len(c.queue) >= s.cfg.MaxQueuedMessages || size > s.cfg.MaxQueuedBytes-c.bytes
+}
+
+func (c *socket) queuedPausedSubscription() *subscription {
+	for _, f := range c.queue {
+		if f.sub != nil && f.sub.paused {
+			return f.sub
+		}
+	}
+	return nil
+}
+
+func (c *socket) overflowSubscription(sub *subscription) {
+	sub.overflow = true
+	c.dropSubscriptionFrames(sub)
+	notify(c.app.maintenance)
+}
+
+func (c *socket) dropSubscriptionFrames(sub *subscription) {
+	c.purgeFrames(func(f frame) bool { return f.sub == sub })
+}
+
+func (c *socket) purgeFrames(drop func(frame) bool) {
+	kept := c.queue[:0]
+	for _, f := range c.queue {
+		if drop(f) {
+			c.releaseFrame(f)
+		} else {
+			kept = append(kept, f)
+		}
+	}
+	clear(c.queue[len(kept):])
+	c.queue = kept
 }
 
 func (s *Server) takeFrame(c *socket) (frame, time.Time, bool) {
@@ -252,16 +347,21 @@ func (c *socket) dequeue(i int) frame {
 	copy(c.queue[i:], c.queue[i+1:])
 	c.queue[len(c.queue)-1] = frame{}
 	c.queue = c.queue[:len(c.queue)-1]
-	c.bytes -= len(f.payload)
-	c.app.queue.removed(1, len(f.payload))
-	if f.sub != nil {
-		f.sub.queuedBytes -= len(f.payload)
-		f.sub.queuedMessages--
-	}
+	c.releaseFrame(f)
 	if len(c.queue) != 0 {
 		notify(c.wake)
 	}
 	return f
+}
+
+func (c *socket) releaseFrame(f frame) {
+	size := len(f.payload)
+	c.bytes -= size
+	c.app.queue.removed(1, size)
+	if f.sub != nil {
+		f.sub.queuedBytes -= size
+		f.sub.queuedMessages--
+	}
 }
 
 func (f frame) stale(now time.Time) bool {

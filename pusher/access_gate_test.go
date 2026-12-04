@@ -4,6 +4,7 @@ package pusher
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -115,6 +116,38 @@ func TestAddressedInvalidationFencesOnlyMatchingPendingSubscription(t *testing.T
 			} else {
 				require.NoError(t, <-done)
 			}
+		})
+	}
+}
+
+func TestAuthorizationLifetimeIncludesTimeInTransit(t *testing.T) {
+	t.Parallel()
+	for _, offset := range []time.Duration{-time.Hour, time.Hour} {
+		t.Run(offset.String(), func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				s := &Server{
+					cfg:           Config{AuthorizeTimeout: time.Second, RefreshInterval: 10 * time.Millisecond},
+					authorization: make(chan struct{}, 1),
+				}
+				app := &application{settings: App{
+					Authorize: func(_ context.Context, _ []AccessRequest) ([]AccessDecision, error) {
+						time.Sleep(50 * time.Millisecond)
+						remoteNow := time.Now().Add(offset)
+						remoteExpiry := remoteNow.Add(150 * time.Millisecond)
+						// The authorization service sends a duration. Its wall clock
+						// is independent from the gateway's monotonic timer.
+						remaining := remoteExpiry.Sub(remoteNow)
+						time.Sleep(150 * time.Millisecond)
+						return []AccessDecision{{Allowed: true, Generation: 1, TTL: remaining}}, nil
+					},
+				}}
+				sent, decisions, err := s.authorize(t.Context(), app, []AccessRequest{{}})
+				require.NoError(t, err)
+				require.GreaterOrEqual(t, time.Since(sent), 200*time.Millisecond)
+				require.False(t, s.validChannelGrant(decisions[0], 1, sent))
+				require.False(t, validGrant(decisions[0], 1, sent))
+			})
 		})
 	}
 }

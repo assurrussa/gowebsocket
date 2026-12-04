@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -19,7 +20,8 @@ const (
 	writeTimeout    = 2 * time.Second
 	maxCommandBytes = 16 << 10
 	eventSubscribed = "pusher_internal:subscription_succeeded"
-	eventError      = "pusher:error"
+	eventError      = "pusher:subscription_error"
+	closeRetryLater = 4100
 	privatePrefix   = "private-"
 	presencePrefix  = "presence-"
 )
@@ -234,11 +236,17 @@ func (c *socket) readLoop(ctx context.Context) {
 		if json.Unmarshal(input, &message) != nil {
 			return
 		}
-		c.handle(ctx, message)
+		if !c.handle(ctx, message) {
+			// Stock Echo stays pending after a server-side subscription error.
+			// This code makes it reconnect with backoff and obtain a fresh grant.
+			_ = c.ws.WriteControl(ws.CloseMessage, ws.FormatCloseMessage(closeRetryLater, "subscription temporarily unavailable"),
+				time.Now().Add(writeTimeout))
+			return
+		}
 	}
 }
 
-func (c *socket) handle(ctx context.Context, message command) {
+func (c *socket) handle(ctx context.Context, message command) bool {
 	switch message.Event {
 	case "pusher:ping":
 		c.reply("pusher:pong", "", "{}")
@@ -248,13 +256,16 @@ func (c *socket) handle(ctx context.Context, message command) {
 		var params channelCommand
 		if json.Unmarshal(message.Data, &params) != nil || !validChannel(params.Channel) {
 			c.badSubscription(params.Channel, "Invalid channel")
-			return
+			return true
 		}
 		if message.Event == "pusher:subscribe" {
 			if err := c.server.subscribe(ctx, c, params); err != nil {
+				if errors.Is(err, errRetrySubscription) {
+					return false
+				}
 				c.badSubscription(params.Channel, "Subscription refused")
 			}
-			return
+			return true
 		}
 		c.server.mu.Lock()
 		if sub := c.subs[params.Channel]; sub != nil {
@@ -264,6 +275,7 @@ func (c *socket) handle(ctx context.Context, message command) {
 		}
 		c.server.mu.Unlock()
 	}
+	return true
 }
 
 func (c *socket) reply(kind, name, data string) {
@@ -273,7 +285,7 @@ func (c *socket) reply(kind, name, data string) {
 }
 
 func (c *socket) badSubscription(name, message string) {
-	response := fmt.Sprintf(`{"code":4009,"message":%q}`, message)
+	response := fmt.Sprintf(`{"type":"SubscriptionRefused","error":%q,"status":4300}`, message)
 	c.reply(eventError, name, response)
 }
 

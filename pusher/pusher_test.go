@@ -97,6 +97,12 @@ func signature(key, input string) string {
 
 func subscribe(t *testing.T, b browser, channel, channelData string) {
 	t.Helper()
+	sendSubscribe(t, b, channel, channelData)
+	require.Equal(t, subscriptionSucceeded, read(t, b.Conn).Event)
+}
+
+func sendSubscribe(t *testing.T, b browser, channel, channelData string) {
+	t.Helper()
 	input := b.id + ":" + channel
 	if channelData != "" {
 		input += ":" + channelData
@@ -106,7 +112,6 @@ func subscribe(t *testing.T, b browser, channel, channelData string) {
 			"channel": channel, "auth": appKey + ":" + signature(appSecret, input), "channel_data": channelData,
 		},
 	}))
-	require.Equal(t, subscriptionSucceeded, read(t, b.Conn).Event)
 }
 
 func publishHTTP(t *testing.T, addr, body string, stamp int64, mutate bool) int {
@@ -302,4 +307,54 @@ func TestMissedInvalidationExpiresIdlePresence(t *testing.T) {
 	leave := read(t, boris.Conn)
 	require.Equal(t, memberRemoved, leave.Event)
 	require.JSONEq(t, `{"user_id":"Anna"}`, leave.Data)
+}
+
+func TestTransientInitialAuthorizationRequestsProtocolReconnect(t *testing.T) {
+	t.Parallel()
+	var accept atomic.Bool
+	server, addr := run(t, pusher.App{
+		ID: appID, Key: appKey, Secret: appSecret, Protected: true,
+		Authorize: func(_ context.Context, in []pusher.AccessRequest) ([]pusher.AccessDecision, error) {
+			decisions := make([]pusher.AccessDecision, len(in))
+			for i := range decisions {
+				decisions[i] = pusher.AccessDecision{
+					Allowed: accept.Load(), Unavailable: !accept.Load(), Generation: 1, TTL: time.Minute,
+				}
+			}
+			return decisions, nil
+		},
+	})
+	first := dial(t, addr)
+	require.NoError(t, server.Register(pusher.Binding{
+		AppID: appID, SocketID: first.id, Channel: privateChannel, Principal: annaSubject,
+		SessionRef: "session", Generation: 1,
+	}))
+	sendSubscribe(t, first, privateChannel, "")
+	_, _, err := first.ReadMessage()
+	require.True(t, ws.IsCloseError(err, 4100), "expected Pusher reconnect with backoff, got %v", err)
+
+	accept.Store(true)
+	second := dial(t, addr)
+	require.NotEqual(t, first.id, second.id)
+	require.NoError(t, server.Register(pusher.Binding{
+		AppID: appID, SocketID: second.id, Channel: privateChannel, Principal: annaSubject,
+		SessionRef: "session", Generation: 1,
+	}))
+	subscribe(t, second, privateChannel, "")
+	require.NoError(t, second.WriteJSON(map[string]any{"event": "pusher:ping", "data": map[string]any{}}))
+	require.Equal(t, "pusher:pong", read(t, second.Conn).Event)
+}
+
+func TestOversizedPresenceInfoLeavesExistingChannelUsable(t *testing.T) {
+	t.Parallel()
+	server, addr := run(t, pusher.App{ID: appID, Key: appKey, Secret: appSecret})
+	tab := dial(t, addr)
+	subscribe(t, tab, "public-alerts", "")
+	sendSubscribe(t, tab, presenceChannel, `{"user_id":"Anna","user_info":{"label":"`+strings.Repeat("x", 1024)+`"}}`)
+	refusal := read(t, tab.Conn)
+	require.Equal(t, "pusher:subscription_error", refusal.Event)
+	require.Equal(t, presenceChannel, refusal.Channel)
+	require.NoError(t, server.Publish(t.Context(), appID, []string{"public-alerts"},
+		pusher.Event{Name: "message", Data: "{}"}, ""))
+	require.Equal(t, "message", read(t, tab.Conn).Event)
 }

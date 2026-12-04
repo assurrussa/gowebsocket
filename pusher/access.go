@@ -74,12 +74,7 @@ func (s *Server) Invalidate(message Invalidation) error {
 		}
 		all = true
 	}
-	for sub := range app.pendingGrants {
-		if all || message.Principal != "" && sub.binding.Principal == message.Principal ||
-			message.SessionRef != "" && sub.binding.SessionRef == message.SessionRef {
-			sub.version++
-		}
-	}
+	app.fencePending(message, all)
 	now := time.Now()
 	switch {
 	case all:
@@ -99,6 +94,16 @@ func (s *Server) Invalidate(message Invalidation) error {
 	}
 	notify(app.wake)
 	return nil
+}
+
+func (a *application) fencePending(message Invalidation, all bool) {
+	for sub := range a.pendingGrants {
+		matches := all || message.Principal != "" && sub.binding.Principal == message.Principal ||
+			message.SessionRef != "" && sub.binding.SessionRef == message.SessionRef
+		if matches && (message.MinGeneration == 0 || sub.minGeneration < a.generationFloor(sub.binding)) {
+			sub.version++
+		}
+	}
 }
 
 func (a *application) advanceFloor(msg Invalidation) bool {

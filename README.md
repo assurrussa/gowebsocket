@@ -21,7 +21,11 @@ An app can opt into protected subscriptions using the [control API](cmd/gowebsoc
 The server owns subscriptions and checks authorization before delivery. A
 revoked channel stops receiving frames on the server, including in a quiet
 presence channel. Stock Echo retains its local channel state until it
-subscribes again or reconnects. Cache channels, encrypted channels, whispers
+subscribes again or reconnects. If the gateway cannot complete an initial
+authorization because of a temporary service failure, it closes with Pusher
+code `4100` so Echo reconnects with backoff and requests a fresh grant.
+Presence follows Pusher's limits of 100 distinct members, 1 KiB of user info
+and 128 characters per user ID. Cache channels, encrypted channels, whispers
 and multi-node channel distribution are outside this compatibility profile.
 
 Use the [capacity runner](examples/capacity) to measure both cached channel
