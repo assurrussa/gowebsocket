@@ -1,6 +1,8 @@
 package pusher_test
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
 	"strings"
 	"testing"
@@ -11,6 +13,41 @@ import (
 
 	"github.com/assurrussa/gowebsocket/pusher"
 )
+
+func TestProtectedPresencePreservesNewBindingAcrossRepeatedLeave(t *testing.T) {
+	t.Parallel()
+	s, addr := run(t, pusher.App{
+		ID: appID, Key: appKey, Secret: appSecret, Protected: true,
+		Authorize: func(_ context.Context, req []pusher.AccessRequest) ([]pusher.AccessDecision, error) {
+			out := make([]pusher.AccessDecision, len(req))
+			for i := range out {
+				out[i] = pusher.AccessDecision{Allowed: true, Generation: 1, TTL: time.Minute}
+			}
+			return out, nil
+		},
+	})
+	b := dial(t, addr)
+	id := strings.Repeat("я", 128)
+	member, err := json.Marshal(map[string]string{"user_id": id})
+	require.NoError(t, err)
+	binding := pusher.Binding{
+		AppID: appID, SocketID: b.id, Channel: presenceChannel, Principal: "principal",
+		SessionRef: "presence-review-session", PresenceUserID: id, Generation: 1,
+	}
+	tooLong := binding
+	tooLong.PresenceUserID += "я"
+	require.ErrorIs(t, s.Register(tooLong), pusher.ErrInvalid)
+	require.NoError(t, s.Register(binding))
+	subscribe(t, b, presenceChannel, string(member))
+
+	// The host may register the next join before the gateway sees the leave.
+	require.NoError(t, s.Register(binding))
+	for range 2 {
+		require.NoError(t, b.WriteMessage(ws.TextMessage,
+			[]byte(`{"event":"pusher:unsubscribe","data":{"channel":"`+presenceChannel+`"}}`)))
+	}
+	subscribe(t, b, presenceChannel, string(member))
+}
 
 func TestAppSigningCredentialsAreIsolated(t *testing.T) {
 	t.Parallel()

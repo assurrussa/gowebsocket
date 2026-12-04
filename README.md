@@ -22,9 +22,10 @@ The server owns subscriptions and checks authorization before delivery. A
 revoked channel stops receiving frames on the server, including in a quiet
 presence channel. Stock Echo retains its local channel state until it
 subscribes again or reconnects. Once the gateway receives a subscribe command,
-a temporary authorization failure, a full presence roster, or a full writer
-queue can trigger Pusher close code `4100`. Echo reconnects with backoff and
-requests a fresh grant. After a hard gateway rejection, reconnect before
+a temporary authorization failure or a full presence roster can trigger Pusher
+close code `4100`. The gateway also uses this code when a socket's writer queue
+cannot fit a ready frame. Echo reconnects with backoff and requests fresh grants
+for its channels. After a hard gateway rejection, reconnect before
 retrying that subscription. When the host returns an error from
 `/broadcasting/auth`, handle the error and retry the subscription in the app.
 Presence follows Pusher's limits of 100 distinct members, 1 KiB of user info
@@ -36,6 +37,8 @@ admits at most 10,000 subscriptions needing event authorization per publication
 and eight such publications across the server. It returns HTTP 503 before
 enqueueing any frames if either limit is exceeded. Signed HTTP publication
 returns `200 {}` after the gateway accepts the event for in-memory delivery.
+If the encoded frame exceeds the queue byte limit for any target channel,
+the gateway rejects the whole publication with HTTP 400.
 The gateway completes any event checks independently of the HTTP request
 and queues approved frames in publication order within each subscription.
 A failed check skips delivery to that batch. Under queue pressure a socket

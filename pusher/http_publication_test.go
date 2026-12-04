@@ -18,11 +18,21 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const (
+	reviewDataKey = "data"
+	reviewNameKey = "name"
+)
+
 func publishReviewHTTP(t *testing.T, s *Server, event string) {
 	t.Helper()
-	settings := s.byID[reviewApp].settings
-	body, err := json.Marshal(map[string]string{"name": event, "data": "{}", "channel": reviewPrivate})
+	body, err := json.Marshal(map[string]string{reviewNameKey: event, reviewDataKey: "{}", "channel": reviewPrivate})
 	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, postReviewPublication(t, s, body))
+}
+
+func postReviewPublication(t *testing.T, s *Server, body []byte) int {
+	t.Helper()
+	settings := s.byID[reviewApp].settings
 	digest := md5.Sum(body) //nolint:gosec // Same wire signature as a Reverb publisher.
 	path := "/apps/" + reviewApp + "/events"
 	query := url.Values{
@@ -36,11 +46,41 @@ func publishReviewHTTP(t *testing.T, s *Server, event string) {
 	r := httptest.NewRequestWithContext(ctx, http.MethodPost, path+"?"+query.Encode(), strings.NewReader(string(body)))
 	w := httptest.NewRecorder()
 	s.ServeHTTP(w, r)
-	require.Equal(t, http.StatusOK, w.Code)
+	return w.Code
 }
 
 func allowReviewEvent(req AccessRequest) []AccessDecision {
 	return []AccessDecision{{Allowed: true, Generation: req.MinGeneration, TTL: time.Minute, CheckEvent: true}}
+}
+
+func TestPublicationRejectsOversizedWireFrameBeforeFanout(t *testing.T) {
+	t.Parallel()
+	s, app := newPolicyTestServer(t, nilAuthorizer)
+	s.cfg.MaxMessageBytes = 1024
+	s.cfg.MaxEventBytes = 64
+	event := Event{Name: reviewEvent, Data: strings.Repeat("<", 30)}
+	smallFrame := encode(event.Name, reviewPublic, event.Data)
+	s.cfg.MaxQueuedBytes = len(smallFrame)
+	channels := []string{reviewPublic, reviewPrivate}
+	ordinary := addPolicyTestSubscription(app, reviewPublic, "1.1", false)
+	protected := addPolicyTestSubscription(app, reviewPrivate, "2.1", true)
+
+	require.ErrorIs(t, s.Publish(t.Context(), reviewApp, channels, event, ""), ErrInvalid)
+	body, err := json.Marshal(map[string]any{reviewNameKey: event.Name, reviewDataKey: event.Data, "channels": channels})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusBadRequest, postReviewPublication(t, s, body))
+	for _, sub := range []*subscription{ordinary, protected} {
+		require.Empty(t, sub.socket.queue)
+		require.False(t, sub.overflow)
+	}
+	require.Zero(t, s.policyPublications)
+
+	body, err = json.Marshal(map[string]string{reviewNameKey: event.Name, reviewDataKey: event.Data, "channel": reviewPublic})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, postReviewPublication(t, s, body))
+	f, ok := s.takeFrame(ordinary.socket)
+	require.True(t, ok)
+	require.Equal(t, smallFrame, f.payload)
 }
 
 func TestHTTPPublicationReturnsBeforePolicyAndKeepsOrder(t *testing.T) {

@@ -43,7 +43,7 @@ func presence(raw string) (string, map[string]any, error) {
 			}
 		}
 	}
-	if userID == "" || utf8.RuneCountInString(userID) > maxPresenceIDLength || len(member.UserInfo) > maxPresenceInfo {
+	if !validPresenceID(userID) || len(member.UserInfo) > maxPresenceInfo {
 		return "", nil, ErrInvalid
 	}
 	var info map[string]any
@@ -51,6 +51,10 @@ func presence(raw string) (string, map[string]any, error) {
 		return "", nil, ErrInvalid
 	}
 	return userID, info, nil
+}
+
+func validPresenceID(id string) bool {
+	return id != "" && utf8.ValidString(id) && utf8.RuneCountInString(id) <= maxPresenceIDLength
 }
 
 func stringsPresence(name string) bool { return strings.HasPrefix(name, presencePrefix) }
@@ -76,6 +80,10 @@ func (s *Server) subscribe(ctx context.Context, c *socket, params channelCommand
 	if s.closed || c.closed {
 		s.mu.Unlock()
 		return ErrUnavailable
+	}
+	if c.retry {
+		s.mu.Unlock()
+		return errRetrySubscription
 	}
 	if existing := c.subs[sub.name]; existing != nil {
 		if existing.userID != "" {
@@ -113,7 +121,7 @@ func (s *Server) subscribe(ctx context.Context, c *socket, params channelCommand
 	delete(c.app.pendingGrants, sub)
 	// A matching invalidation or replacement registration fences this
 	// response. Notifications for other principals leave it valid.
-	if err != nil || s.closed || c.closed || sub.version != 0 ||
+	if err != nil || s.closed || c.closed || c.retry || sub.version != 0 ||
 		c.bindings[sub.name] != reg || !time.Now().Before(reg.expiry) {
 		return errRetrySubscription
 	}
@@ -221,8 +229,7 @@ func (s *Server) ack(sub *subscription, required bool) error {
 	if len(payload) == 0 || len(payload) > s.cfg.MaxQueuedBytes {
 		return ErrInvalid
 	}
-	s.enqueue(sub.socket, frame{payload: payload, sub: sub})
-	if sub.overflow {
+	if !s.queueFrame(sub.socket, frame{payload: payload, sub: sub}, false) {
 		return errRetrySubscription
 	}
 	return nil
@@ -235,7 +242,8 @@ func (s *Server) remove(sub *subscription) {
 	sub.closed = true
 	c, topic := sub.socket, sub.topic
 	delete(c.subs, sub.name)
-	delete(c.bindings, sub.name)
+	// An active subscription has already consumed its binding. Any new
+	// registration here can belong to a later subscribe on the same socket.
 	delete(topic.subscriptions, c)
 	if !sub.writing {
 		c.app.index(sub, false)
@@ -266,7 +274,13 @@ func (s *Server) presenceUpdate(sub *subscription, event string, data map[string
 }
 
 func (s *Server) enqueue(c *socket, f frame) bool {
-	if c.closed || len(f.payload) == 0 || (f.sub != nil && (f.sub.closed || f.sub.overflow)) {
+	return s.queueFrame(c, f, true)
+}
+
+// A failed subscribe acknowledgement is handled by the reader. An established
+// socket that cannot accept ready frames must signal the loss to the client.
+func (s *Server) queueFrame(c *socket, f frame, retryOnFull bool) bool {
+	if c.closed || c.retry || len(f.payload) == 0 || (f.sub != nil && (f.sub.closed || f.sub.overflow)) {
 		return false
 	}
 	size := len(f.payload)
@@ -282,10 +296,11 @@ func (s *Server) enqueue(c *socket, f frame) bool {
 		}
 	}
 	if s.socketQueueFull(c, size) {
-		if f.sub != nil {
+		if f.sub != nil && f.sub.paused {
 			c.overflowSubscription(f.sub)
-		} else {
-			c.stop()
+		} else if retryOnFull {
+			c.retry = true
+			notify(c.wake)
 		}
 		return false
 	}
@@ -376,11 +391,15 @@ func (c *socket) purgeFrames(drop func(frame) bool) {
 type writeWindow struct {
 	expiry   time.Time
 	deadline time.Time
+	retry    bool
 }
 
 func (s *Server) commitFrame(c *socket, prepared writeWindow) (frame, writeWindow, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if c.retry {
+		return frame{}, writeWindow{retry: true}, false
+	}
 	now := time.Now()
 	i := c.nextFrame(now)
 	if i < 0 {

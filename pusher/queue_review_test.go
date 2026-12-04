@@ -2,11 +2,61 @@
 package pusher
 
 import (
+	"context"
+	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	ws "github.com/fasthttp/websocket"
 	"github.com/stretchr/testify/require"
 )
+
+func TestReadyQueueOverflowPromptsReconnect(t *testing.T) {
+	t.Parallel()
+	s, err := New(Config{
+		Apps:               []App{{ID: reviewApp, Key: reviewKey, Secret: reviewSecret}},
+		AllowMissingOrigin: true, MaxQueuedMessages: 2,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		require.NoError(t, s.Shutdown(ctx))
+	})
+	endpoint := httptest.NewServer(s)
+	t.Cleanup(endpoint.Close)
+	url := "ws" + strings.TrimPrefix(endpoint.URL, "http") + "/app/" + reviewKey
+	client, response, err := ws.DefaultDialer.DialContext(t.Context(), url, nil)
+	if response != nil {
+		require.NoError(t, response.Body.Close())
+	}
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = client.Close() })
+	require.NoError(t, client.SetReadDeadline(time.Now().Add(time.Second)))
+	_, _, err = client.ReadMessage() // connection_established
+	require.NoError(t, err)
+
+	fillQueue := func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		for _, c := range s.byID[reviewApp].sockets {
+			busy, quiet := &subscription{socket: c, name: "ticker"}, &subscription{socket: c, name: "notice"}
+			require.NoError(t, s.join(busy))
+			require.NoError(t, s.join(quiet))
+			c.dropSubscriptionFrames(busy)
+			c.dropSubscriptionFrames(quiet)
+			require.True(t, s.enqueue(c, frame{payload: []byte("tick 1"), sub: busy, business: true}))
+			require.True(t, s.enqueue(c, frame{payload: []byte("tick 2"), sub: busy, business: true}))
+			require.False(t, s.enqueue(c, frame{payload: []byte("notice"), sub: quiet, business: true}))
+			require.False(t, quiet.overflow)
+			require.Same(t, quiet, c.subs[quiet.name])
+		}
+	}
+	fillQueue()
+	_, _, err = client.ReadMessage()
+	require.True(t, ws.IsCloseError(err, closeRetryLater), "expected a reconnect with backoff, got %v", err)
+}
 
 func TestPausedSubscriptionCannotOverflowUnrelatedChannel(t *testing.T) {
 	t.Parallel()

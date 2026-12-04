@@ -18,8 +18,8 @@ const (
 func (s *Server) Register(binding Binding) error {
 	if !isRestricted(binding.Channel) || !validChannel(binding.Channel) || binding.Principal == "" ||
 		binding.SessionRef == "" || len(binding.Principal) > maxIdentityBytes || len(binding.SessionRef) > maxIdentityBytes ||
-		len(binding.PresenceUserID) > maxNameBytes ||
-		(stringsPresence(binding.Channel) != (binding.PresenceUserID != "")) {
+		(stringsPresence(binding.Channel) && !validPresenceID(binding.PresenceUserID)) ||
+		(!stringsPresence(binding.Channel) && binding.PresenceUserID != "") {
 		return ErrInvalid
 	}
 	s.mu.Lock()
@@ -29,7 +29,7 @@ func (s *Server) Register(binding Binding) error {
 		return ErrUnavailable
 	}
 	c := app.sockets[binding.SocketID]
-	if c == nil || c.closed {
+	if c == nil || c.closed || c.retry {
 		return ErrUnknownSocket
 	}
 	if binding.Generation < app.generationFloor(binding) {

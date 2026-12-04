@@ -28,6 +28,8 @@ const (
 	presencePrefix  = "presence-"
 )
 
+var errRetrySocket = errors.New("pusher: outbound queue full")
+
 type socket struct {
 	server     *Server
 	app        *application
@@ -42,6 +44,7 @@ type socket struct {
 	queue      []frame
 	bytes      int
 	closed     bool
+	retry      bool
 }
 
 type subscription struct {
@@ -267,8 +270,7 @@ func (c *socket) readLoop(ctx context.Context) {
 		if !c.handle(ctx, message) {
 			// Stock Echo stays pending after a server-side subscription error.
 			// This code makes it reconnect with backoff and obtain a fresh grant.
-			_ = c.ws.WriteControl(ws.CloseMessage, ws.FormatCloseMessage(closeRetryLater, "subscription temporarily unavailable"),
-				time.Now().Add(writeTimeout))
+			c.closeForRetry("subscription temporarily unavailable")
 			return
 		}
 	}
@@ -298,8 +300,6 @@ func (c *socket) handle(ctx context.Context, message command) bool {
 		c.server.mu.Lock()
 		if sub := c.subs[params.Channel]; sub != nil {
 			c.server.remove(sub)
-		} else {
-			delete(c.bindings, params.Channel)
 		}
 		c.server.mu.Unlock()
 	}
@@ -317,6 +317,10 @@ func (c *socket) badSubscription(name, message string) {
 	c.reply(eventError, name, response)
 }
 
+func (c *socket) closeForRetry(reason string) {
+	_ = c.ws.WriteControl(ws.CloseMessage, ws.FormatCloseMessage(closeRetryLater, reason), time.Now().Add(writeTimeout))
+}
+
 func (c *socket) writeLoop(ctx context.Context) {
 	ticker := time.NewTicker(c.server.cfg.ActivityTimeout)
 	defer ticker.Stop()
@@ -330,6 +334,9 @@ func (c *socket) writeLoop(ctx context.Context) {
 			}
 		case <-c.wake:
 			if err := c.writeFrame(c.ws); err != nil {
+				if errors.Is(err, errRetrySocket) {
+					c.closeForRetry("outbound queue full")
+				}
 				return
 			}
 		}
@@ -349,6 +356,9 @@ func (c *socket) writeFrame(w frameWriter) error {
 		if committed {
 			delivery = f
 			break
+		}
+		if window.retry {
+			return errRetrySocket
 		}
 		if window.deadline.IsZero() {
 			return nil

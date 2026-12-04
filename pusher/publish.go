@@ -188,7 +188,9 @@ func verifyPublication(app App, query url.Values, path string, body []byte, unix
 // optional socket exclusion belong to appID. At most 10,000 subscriptions may
 // require an event decision for one publication. At most eight such publications
 // may hold an audience snapshot across the server. An admission failure returns
-// ErrUnavailable before enqueue. Once admitted, individual delivery is best effort.
+// ErrUnavailable before enqueue. An invalid message, including a frame that
+// exceeds the queue byte limit, returns ErrInvalid. Once admitted, individual
+// delivery is best effort.
 func (s *Server) Publish(ctx context.Context, appID string, channels []string, event Event, exceptSocket string) error {
 	return s.publish(ctx, appID, channels, event, exceptSocket, false)
 }
@@ -197,13 +199,17 @@ func (s *Server) publish(
 	ctx context.Context, appID string, channels []string, event Event, exceptSocket string, background bool,
 ) error {
 	app := s.byID[appID]
-	if app == nil || !s.validPublication(channels, event, exceptSocket) {
+	if app == nil {
 		return ErrInvalid
+	}
+	encoded, err := s.preparePublication(channels, event, exceptSocket)
+	if err != nil {
+		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	pending, err := s.admitPublication(app, channels, event, exceptSocket, background)
+	pending, err := s.admitPublication(app, channels, encoded, exceptSocket, background)
 	if err != nil || len(pending) == 0 {
 		return err
 	}
@@ -229,21 +235,44 @@ func (s *Server) deliverPublication(ctx context.Context, app *application, event
 	s.discardUnapproved(pending)
 }
 
-func (s *Server) validPublication(channels []string, event Event, exceptSocket string) bool {
+type encodedPublication struct {
+	event          Event
+	longestChannel string
+	longestFrame   []byte
+}
+
+func (s *Server) preparePublication(channels []string, event Event, exceptSocket string) (encodedPublication, error) {
 	if len(channels) == 0 || len(channels) > maxAudienceSize || (exceptSocket != "" && !validSocketID(exceptSocket)) {
-		return false
+		return encodedPublication{}, ErrInvalid
 	}
 	if event.Name == "" || len(event.Name) > maxNameBytes || strings.HasPrefix(event.Name, "pusher:") ||
 		strings.HasPrefix(event.Name, "pusher_internal:") || strings.ContainsFunc(event.Name, unicode.IsControl) ||
 		!utf8.ValidString(event.Name) || !utf8.ValidString(event.Data) || len(event.Data) > s.cfg.MaxEventBytes {
-		return false
+		return encodedPublication{}, ErrInvalid
 	}
+	longest := ""
 	for _, name := range channels {
 		if !validChannel(name) {
-			return false
+			return encodedPublication{}, ErrInvalid
+		}
+		if len(name) > len(longest) {
+			longest = name
 		}
 	}
-	return true
+	// Valid channel names use ASCII characters that JSON does not escape.
+	// Encoding the longest name checks the wire size for every target channel.
+	payload := encode(event.Name, longest, event.Data)
+	if len(payload) > s.cfg.MaxQueuedBytes {
+		return encodedPublication{}, ErrInvalid
+	}
+	return encodedPublication{event: event, longestChannel: longest, longestFrame: payload}, nil
+}
+
+func (encoded encodedPublication) frameFor(channel string) []byte {
+	if channel == encoded.longestChannel {
+		return encoded.longestFrame
+	}
+	return encode(encoded.event.Name, channel, encoded.event.Data)
 }
 
 type publicationChannel struct {
@@ -283,7 +312,7 @@ func (f frame) policyStale(now time.Time) bool {
 // Discover the size of the policy audience and reserve space for it before
 // enqueueing even the ordinary part of a mixed publication.
 func (s *Server) admitPublication(
-	app *application, names []string, event Event, exceptSocket string, background bool,
+	app *application, names []string, encoded encodedPublication, exceptSocket string, background bool,
 ) ([]eventCandidate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -315,7 +344,7 @@ func (s *Server) admitPublication(
 			}
 		}
 	}
-	pending := s.queuePublication(channels, event, exceptSocket, now, count)
+	pending := s.queuePublication(channels, encoded, exceptSocket, now, count)
 	if len(pending) > 0 {
 		s.policyPublications++
 		if background {
@@ -333,7 +362,7 @@ func (s *Server) releasePolicyPublication() {
 }
 
 func (s *Server) queuePublication(
-	channels []publicationChannel, event Event, exceptSocket string, now time.Time, count int,
+	channels []publicationChannel, encoded encodedPublication, exceptSocket string, now time.Time, count int,
 ) []eventCandidate {
 	pending := make([]eventCandidate, 0, count)
 	for _, ch := range channels {
@@ -343,7 +372,7 @@ func (s *Server) queuePublication(
 				continue
 			}
 			if payload == nil {
-				payload = encode(event.Name, ch.name, event.Data)
+				payload = encoded.frameFor(ch.name)
 			}
 			f := frame{payload: payload, sub: sub, business: true}
 			if sub.checkEvent {
