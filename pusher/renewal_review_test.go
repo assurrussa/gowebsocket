@@ -164,6 +164,48 @@ func TestShortChannelGrantsRenewBetweenMaintenanceTicks(t *testing.T) {
 	})
 }
 
+func TestActiveChannelRetriesBeforeItsDeadline(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const room = "presence-timed-retry"
+		const memberID = "timed-retry-subscriber"
+		start := time.Now()
+		var calls []time.Duration
+		s := newHTTPPolicyTestServer(t, func(context.Context, []AccessRequest) ([]AccessDecision, error) {
+			calls = append(calls, time.Since(start))
+			call := len(calls)
+			if call > 1 {
+				time.Sleep(60 * time.Millisecond)
+			}
+			if call == 2 {
+				return nil, ErrUnavailable
+			}
+			return []AccessDecision{{Allowed: true, Generation: 1, TTL: 800 * time.Millisecond}}, nil
+		})
+		app := s.byID[reviewApp]
+		c := writerSocket(s, app, "1.1")
+		c.stop = func() {}
+		s.mu.Lock()
+		app.sockets[c.id] = c
+		s.mu.Unlock()
+
+		require.NoError(t, s.Register(Binding{
+			AppID: reviewApp, SocketID: c.id, Channel: room, Generation: 1,
+			Principal: memberID, SessionRef: "timed-retry-session", PresenceUserID: memberID,
+		}))
+		member := `{"user_id":"` + memberID + `"}`
+		auth := reviewKey + ":" + string(sign(reviewSecret, c.id+":"+room+":"+member))
+		require.NoError(t, s.subscribe(t.Context(), c, channelCommand{Channel: room, Auth: auth, ChannelData: member}))
+		time.Sleep(790 * time.Millisecond)
+		synctest.Wait()
+
+		require.Equal(t, []time.Duration{0, 300 * time.Millisecond, 610 * time.Millisecond}, calls)
+		require.False(t, c.retry)
+		require.True(t, c.subs[room].canDeliver(time.Now()))
+		require.Contains(t, app.channels[room].members, memberID)
+	})
+}
+
 func TestAlignedSubscriptionsRenewBeforeTheirDeadline(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

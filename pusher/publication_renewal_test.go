@@ -3,6 +3,8 @@ package pusher
 
 import (
 	"context"
+	"net/http"
+	"strconv"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -172,4 +174,153 @@ func TestChannelRenewalCompletesBeforeEventDecision(t *testing.T) {
 			})
 		})
 	}
+}
+
+const (
+	overlappingFirst  = "overlapping-first"
+	overlappingSecond = "overlapping-second"
+	firstBatchChannel = "private-first-batch"
+)
+
+type overlappingPublicationCase struct {
+	name             string
+	channelFirst     bool
+	waitingForBatch  bool
+	revoke           bool
+	newerChannel     bool
+	firstGeneration  uint64
+	renewalError     bool
+	want             []string
+	wantRenewalFloor []uint64
+}
+
+func TestOverlappingHTTPPublicationsAcrossEventGenerationChange(t *testing.T) {
+	t.Parallel()
+	ordered := []string{overlappingFirst, overlappingSecond}
+	for _, tc := range []overlappingPublicationCase{
+		{name: "first decision during renewal", want: ordered, wantRenewalFloor: []uint64{2}},
+		{name: "first decision after renewal", channelFirst: true, want: ordered, wantRenewalFloor: []uint64{2}},
+		{name: "first check starts during renewal", waitingForBatch: true, want: ordered, wantRenewalFloor: []uint64{2}},
+		{name: "explicit session invalidation", revoke: true, channelFirst: true, wantRenewalFloor: []uint64{2, 2}},
+		{name: "grant skips event generation", newerChannel: true, channelFirst: true, wantRenewalFloor: []uint64{2}},
+		{
+			name: "first decision supersedes renewal", firstGeneration: 3,
+			want: []string{overlappingFirst}, wantRenewalFloor: []uint64{2, 3},
+		},
+		{name: "failed renewal fences awaiting decisions", renewalError: true, channelFirst: true, wantRenewalFloor: []uint64{2, 2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) { checkOverlappingHTTPPublications(t, tc) })
+		})
+	}
+}
+
+type overlappingAuthority struct {
+	scenario       overlappingPublicationCase
+	releaseFirst   chan struct{}
+	releaseChannel chan struct{}
+	renewalFloors  []uint64
+}
+
+func (a *overlappingAuthority) authorize(ctx context.Context, requests []AccessRequest) ([]AccessDecision, error) {
+	req := requests[0]
+	generation := uint64(2)
+	switch {
+	case req.Event == nil:
+		a.renewalFloors = append(a.renewalFloors, req.MinGeneration)
+		select {
+		case <-a.releaseChannel:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if a.scenario.renewalError && len(a.renewalFloors) == 1 {
+			return nil, ErrUnavailable
+		}
+		generation = req.MinGeneration
+		if a.scenario.newerChannel {
+			generation = 3
+		}
+	case req.Event.Name == overlappingFirst:
+		if !a.scenario.waitingForBatch || req.Channel == firstBatchChannel {
+			select {
+			case <-a.releaseFirst:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+		}
+		if req.Channel == firstBatchChannel {
+			generation = 1
+		} else {
+			generation = max(generation, a.scenario.firstGeneration)
+		}
+	}
+	decisions := make([]AccessDecision, len(requests))
+	for i := range decisions {
+		decisions[i] = AccessDecision{Allowed: true, Generation: generation, TTL: time.Minute, CheckEvent: true}
+	}
+	return decisions, nil
+}
+
+func checkOverlappingHTTPPublications(t *testing.T, tc overlappingPublicationCase) {
+	t.Helper()
+	authority := overlappingAuthority{
+		scenario: tc, releaseFirst: make(chan struct{}), releaseChannel: make(chan struct{}),
+	}
+	s := newHTTPPolicyTestServer(t, authority.authorize)
+	app := s.byID[reviewApp]
+	s.mu.Lock()
+	sub := addPolicyTestSubscription(app, reviewPrivate, "1.1", true)
+	if tc.waitingForBatch {
+		for i := range batchSize {
+			addPolicyTestSubscription(app, firstBatchChannel, strconv.Itoa(i)+".2", true)
+		}
+	}
+	s.mu.Unlock()
+	if tc.waitingForBatch {
+		body := []byte(`{"name":"` + overlappingFirst + `","data":"{}","channels":["` +
+			firstBatchChannel + `","` + reviewPrivate + `"]}`)
+		require.Equal(t, http.StatusOK, postReviewPublication(t, s, body))
+	} else {
+		publishReviewHTTP(t, s, overlappingFirst)
+	}
+	synctest.Wait()
+	publishReviewHTTP(t, s, overlappingSecond)
+	synctest.Wait()
+	require.Equal(t, []uint64{2}, authority.renewalFloors)
+	require.Len(t, sub.socket.queue, 2)
+	_, ok := s.takeFrame(sub.socket)
+	require.False(t, ok, "no event can pass the pending channel check")
+
+	if tc.revoke {
+		require.NoError(t, s.Invalidate(Invalidation{AppID: reviewApp, SessionRef: sub.binding.SessionRef}))
+		synctest.Wait()
+	}
+	if tc.channelFirst {
+		close(authority.releaseChannel)
+		synctest.Wait()
+		if tc.renewalError {
+			time.Sleep(250 * time.Millisecond)
+			synctest.Wait()
+		}
+		_, ok := s.takeFrame(sub.socket)
+		require.False(t, ok, "the second event cannot bypass the unresolved first")
+		close(authority.releaseFirst)
+	} else {
+		close(authority.releaseFirst)
+		synctest.Wait()
+		close(authority.releaseChannel)
+	}
+	synctest.Wait()
+
+	require.Equal(t, tc.wantRenewalFloor, authority.renewalFloors)
+	for _, name := range tc.want {
+		f, ok := s.takeFrame(sub.socket)
+		require.True(t, ok, "missing %s", name)
+		require.Equal(t, encode(name, reviewPrivate, "{}"), f.payload)
+	}
+	_, ok = s.takeFrame(sub.socket)
+	require.False(t, ok)
+	require.Empty(t, sub.socket.queue)
+	require.Zero(t, s.policyPublications)
 }

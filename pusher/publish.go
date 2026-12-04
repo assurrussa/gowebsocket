@@ -314,20 +314,26 @@ func (f frame) policyStale(now time.Time) bool {
 		(!f.pending.until.IsZero() && !now.Before(f.pending.until)))
 }
 
-// resumeEvents preserves unresolved checks across a change to a valid channel
-// grant and releases positive checks for the newly granted generation.
-// A slot fenced by an invalidation or failed grant still has its old version.
-func (sub *subscription) resumeEvents(previousVersion uint64) {
+// rebasePendingEvents preserves unresolved event checks across a channel grant
+// change. A fresh grant also releases positive decisions for its generation.
+// Slots fenced by an invalidation or a failed grant still have an older version.
+func (sub *subscription) rebasePendingEvents(previousVersion, confirmedGeneration uint64) {
 	for _, f := range sub.socket.queue {
 		slot := f.pending
 		if f.sub != sub || slot == nil || slot.version != previousVersion {
 			continue
 		}
-		if slot.until.IsZero() || (slot.waitingGeneration != 0 && slot.waitingGeneration == sub.generation) {
+		if slot.until.IsZero() || (slot.waitingGeneration != 0 && slot.waitingGeneration == confirmedGeneration) {
 			slot.version = sub.version
 			slot.waitingGeneration = 0
 		}
 	}
+}
+
+func (c eventCandidate) canCheck(now time.Time) bool {
+	sub := c.sub
+	return !c.slot.discarded && sub.version == c.slot.version && sub.topic != nil &&
+		publicationEligible(sub, "", now) && (!sub.paused || sub.eventRenewing)
 }
 
 // Discover the size of the policy audience and reserve space for it before
@@ -412,7 +418,7 @@ func (s *Server) discardUnapproved(work []eventCandidate) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	for _, take := range work {
-		if take.slot.until.IsZero() && !take.slot.discarded {
+		if !take.slot.discarded && (take.slot.until.IsZero() || take.slot.version != take.sub.version) {
 			sock := take.sub.socket
 			sock.purgeFrames(func(f frame) bool { return f.pending == take.slot })
 			notify(sock.wake)

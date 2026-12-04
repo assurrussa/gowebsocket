@@ -63,6 +63,7 @@ type subscription struct {
 	preciseRefresh bool
 	paused         bool
 	refreshing     bool
+	eventRenewing  bool // A newer event generation paused delivery while the channel is rechecked.
 	overflow       bool
 	checkEvent     bool
 	closed         bool

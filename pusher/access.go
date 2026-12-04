@@ -177,6 +177,7 @@ func (sub *subscription) scheduleAuthorization(minimum uint64, now time.Time) {
 	sub.minGeneration = max(sub.minGeneration, minimum)
 	sub.version++
 	sub.paused = true
+	sub.eventRenewing = false
 	sub.refreshAt = now
 	sub.preciseRefresh = true
 	notify(sub.socket.wake)
@@ -258,6 +259,7 @@ func (s *Server) setGrant(sub *subscription, start time.Time, decision AccessDec
 	sub.preciseRefresh = sub.deadline.Add(-renewalBudget).Sub(sub.refreshAt) <= s.cfg.RefreshInterval
 	sub.checkEvent = decision.CheckEvent
 	sub.paused = false
+	sub.eventRenewing = false
 	notify(sub.socket.wake)
 	if sub.preciseRefresh && sub.refreshAt.Sub(now) < s.cfg.RefreshInterval {
 		notify(sub.socket.app.wake)
@@ -342,6 +344,7 @@ func (s *Server) suspend(sub *subscription) {
 		return
 	}
 	sub.paused = true
+	sub.eventRenewing = false
 	s.detach(sub)
 	notify(sub.socket.app.wake)
 }
@@ -424,15 +427,19 @@ func (s *Server) renewWorker(ctx context.Context, app *application, work <-chan 
 		case <-ctx.Done():
 			return
 		case batch := <-work:
-			requests := make([]AccessRequest, len(batch))
-			for i, take := range batch {
-				requests[i] = take.request
-			}
-			start, decisions, err := s.authorizeRenewal(ctx, app, requests)
-			s.finishRenewal(batch, start, decisions, err)
+			s.renewBatch(ctx, app, batch)
 			finished <- struct{}{}
 		}
 	}
+}
+
+func (s *Server) renewBatch(ctx context.Context, app *application, batch []renewal) {
+	requests := make([]AccessRequest, len(batch))
+	for i, take := range batch {
+		requests[i] = take.request
+	}
+	start, decisions, err := s.authorizeRenewal(ctx, app, requests)
+	s.finishRenewal(batch, start, decisions, err)
 }
 
 func (s *Server) due(app *application, now time.Time) ([]renewal, time.Time) {
@@ -469,6 +476,9 @@ func (s *Server) due(app *application, now time.Time) ([]renewal, time.Time) {
 func (s *Server) finishRenewal(work []renewal, start time.Time, decisions []AccessDecision, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
 	for i, take := range work {
 		var decision AccessDecision
 		if err == nil {
@@ -479,11 +489,17 @@ func (s *Server) finishRenewal(work []renewal, start time.Time, decisions []Acce
 }
 
 // applyRenewal applies a result with the server mutex held.
-func (s *Server) applyRenewal(take renewal, start time.Time, decision AccessDecision, err error) bool {
+func (s *Server) applyRenewal(take renewal, start time.Time, decision AccessDecision, err error) {
 	sub := take.sub
 	sub.refreshing = false
-	if sub.closed || sub.socket.retry || take.version != sub.version {
-		return false
+	if sub.closed || sub.socket.retry {
+		return
+	}
+	if take.version != sub.version {
+		// An event-triggered check can finish outside the renewal dispatcher.
+		// A superseding generation still needs a channel check.
+		notify(sub.socket.app.wake)
+		return
 	}
 	now := time.Now()
 	if sub.topic != nil && (sub.overflow || !now.Before(sub.deadline)) {
@@ -499,36 +515,31 @@ func (s *Server) applyRenewal(take renewal, start time.Time, decision AccessDeci
 			// Delivery and roster updates could have been missed. Stock Echo
 			// needs a new connection to rebuild its state from a fresh grant.
 			sub.socket.requestRetry()
-			return false
+			return
 		}
 		s.setGrant(sub, start, decision)
 		if sub.version != take.version {
-			sub.resumeEvents(take.version)
+			sub.rebasePendingEvents(take.version, sub.generation)
 		}
-		return true
 	default:
 		s.pauseForRetry(sub, now)
 	}
-	return false
 }
 
 func (s *Server) pauseForRetry(sub *subscription, now time.Time) {
-	if !sub.paused {
+	if !sub.paused || sub.eventRenewing {
 		sub.paused = true
+		sub.eventRenewing = false
 		sub.version++
+		notify(sub.socket.wake)
 	}
 	delay := 250 * time.Millisecond
 	if sub.topic == nil {
 		delay = time.Second
 	}
 	sub.refreshAt = now.Add(max(s.cfg.RefreshInterval, delay))
-	sub.preciseRefresh = false
-}
-
-type eventRenewal struct {
-	channel renewal
-	slot    *pendingPublication
-	event   AccessDecision
+	sub.preciseRefresh = sub.topic != nil
+	notify(sub.socket.app.wake)
 }
 
 func (s *Server) validateEventBatch(ctx context.Context, app *application, event Event, work []eventCandidate) {
@@ -545,87 +556,51 @@ func (s *Server) validateEventBatch(ctx context.Context, app *application, event
 	}
 	checks := s.applyEventDecisions(app, start, pending, decisions)
 	if len(checks) != 0 {
-		s.renewForEvent(ctx, app, start, checks)
+		s.renewBatch(ctx, app, checks)
 	}
 }
 
 func (s *Server) applyEventDecisions(
 	app *application, start time.Time, pending []eventCandidate, decisions []AccessDecision,
-) []eventRenewal {
+) []renewal {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil
 	}
-	var checks []eventRenewal
+	var checks []renewal
 	for i, take := range pending {
 		sub := take.sub
 		decision := decisions[i]
 		now := time.Now()
-		if take.slot.discarded || sub.version != take.slot.version || !sub.canDeliver(now) || decision.Unavailable {
+		if !take.canCheck(now) || decision.Unavailable {
 			continue
 		}
-		if decision.Generation > sub.generation {
+		approved := validGrant(decision, sub.minGeneration, start)
+		if decision.Generation > sub.minGeneration {
 			// An event lookup can see a newer policy before its invalidation
-			// reaches the gateway. Renew the channel at that generation.
+			// reaches the gateway. Carry unresolved slots into the channel check.
+			previous := sub.version
 			sub.scheduleAuthorization(decision.Generation, now)
-			if !validGrant(decision, sub.minGeneration, start) {
+			sub.eventRenewing = true
+			sub.rebasePendingEvents(previous, 0)
+			if !sub.refreshing && approved {
+				sub.refreshing = true
+				checks = append(checks, renewal{sub: sub, version: sub.version, request: sub.request(nil)})
+			} else {
 				notify(app.wake)
-				continue
 			}
-			take.slot.version = sub.version
-			if sub.refreshing {
-				// Keep the positive decision in its queue slot while the
-				// current renewal finishes and a fresh one can catch up.
-				take.slot.until = start.Add(decision.TTL)
-				take.slot.waitingGeneration = decision.Generation
-				notify(app.wake)
-				continue
-			}
-			sub.refreshing = true
-			checks = append(checks, eventRenewal{
-				channel: renewal{sub: sub, version: sub.version, request: sub.request(nil)},
-				slot:    take.slot,
-				event:   decision,
-			})
+		}
+		if !approved {
 			continue
 		}
-		approveEvent(sub, take.slot, start, decision)
+		take.slot.until = start.Add(decision.TTL)
+		if sub.eventRenewing {
+			take.slot.waitingGeneration = decision.Generation
+		}
+		notify(sub.socket.wake)
 	}
 	return checks
-}
-
-func (s *Server) renewForEvent(ctx context.Context, app *application, eventStart time.Time, checks []eventRenewal) {
-	requests := make([]AccessRequest, len(checks))
-	for i, check := range checks {
-		requests[i] = check.channel.request
-	}
-	start, decisions, err := s.authorizeRenewal(ctx, app, requests)
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.closed {
-		return
-	}
-	for i, check := range checks {
-		var decision AccessDecision
-		if err == nil {
-			decision = decisions[i]
-		}
-		if s.applyRenewal(check.channel, start, decision, err) {
-			approveEvent(check.channel.sub, check.slot, eventStart, check.event)
-		}
-	}
-}
-
-// approveEvent makes the existing queue slot writable. It is called under s.mu.
-func approveEvent(sub *subscription, slot *pendingPublication, start time.Time, decision AccessDecision) {
-	if slot.discarded || decision.Generation != sub.generation || !sub.canDeliver(time.Now()) ||
-		!validGrant(decision, sub.minGeneration, start) {
-		return
-	}
-	slot.version = sub.version
-	slot.until = start.Add(decision.TTL)
-	notify(sub.socket.wake)
 }
 
 func (s *Server) eventRequests(work []eventCandidate, event *Event) ([]eventCandidate, []AccessRequest) {
@@ -639,7 +614,7 @@ func (s *Server) eventRequests(work []eventCandidate, event *Event) ([]eventCand
 	now := time.Now()
 	for _, take := range work {
 		sub := take.sub
-		if !take.slot.discarded && !sub.socket.retry && sub.version == take.slot.version && sub.canDeliver(now) {
+		if take.canCheck(now) {
 			pending = append(pending, take)
 			requests = append(requests, sub.request(event))
 		}
