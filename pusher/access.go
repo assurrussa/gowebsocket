@@ -178,6 +178,7 @@ func (sub *subscription) scheduleAuthorization(minimum uint64, now time.Time) {
 	sub.version++
 	sub.paused = true
 	sub.refreshAt = now
+	sub.preciseRefresh = true
 	notify(sub.socket.wake)
 }
 
@@ -246,16 +247,19 @@ func (s *Server) setGrant(sub *subscription, start time.Time, decision AccessDec
 	now := time.Now()
 	minimum := s.minRenewalDelay()
 	elapsed := now.Sub(start)
+	renewalBudget := elapsed + minimum
 	// Leave time for another check with the observed latency and bound retries
 	// as the same underlying snapshot approaches the end of its validity.
-	margin := max(min(decision.TTL/2, 5*time.Second), elapsed+minimum)
+	margin := max(min(decision.TTL/2, 5*time.Second), renewalBudget)
 	slack := sub.deadline.Sub(now) - elapsed
 	gap := max(minimum, min(s.cfg.RefreshInterval, slack/2))
 	sub.refreshAt = maxTime(sub.deadline.Add(-margin), now.Add(gap))
+	// Use the exact time when waiting one tick could spend the renewal budget.
+	sub.preciseRefresh = sub.deadline.Add(-renewalBudget).Sub(sub.refreshAt) <= s.cfg.RefreshInterval
 	sub.checkEvent = decision.CheckEvent
 	sub.paused = false
 	notify(sub.socket.wake)
-	if sub.refreshAt.Sub(now) < s.cfg.RefreshInterval {
+	if sub.preciseRefresh && sub.refreshAt.Sub(now) < s.cfg.RefreshInterval {
 		notify(sub.socket.app.wake)
 	}
 }
@@ -300,14 +304,19 @@ func (s *Server) maintain(app *application) {
 	ticker := time.NewTicker(s.cfg.RefreshInterval)
 	defer ticker.Stop()
 	for {
+		var tick bool
 		select {
 		case <-s.stop:
 			return
 		case <-ticker.C:
+			tick = true
 		case <-app.maintenance:
 		}
 		now := time.Now()
 		s.mu.Lock()
+		if tick {
+			app.renewThrough = now
+		}
 		for _, sock := range app.sockets {
 			for key, reg := range sock.bindings {
 				if !now.Before(reg.expiry) {
@@ -342,6 +351,27 @@ func (s *Server) suspend(sub *subscription) {
 // Individual calls still pass through the server-wide authorization limit.
 const renewalWorkers = 8
 
+func (s *Server) authorizeRenewal(
+	ctx context.Context, app *application, requests []AccessRequest,
+) (time.Time, []AccessDecision, error) {
+	select {
+	case app.renewalSlots <- struct{}{}:
+		defer func() { <-app.renewalSlots }()
+	case <-s.stop:
+		return time.Now(), nil, ErrUnavailable
+	case <-ctx.Done():
+		return time.Now(), nil, ctx.Err()
+	}
+	select {
+	case <-s.stop:
+		return time.Now(), nil, ErrUnavailable
+	case <-ctx.Done():
+		return time.Now(), nil, ctx.Err()
+	default:
+		return s.authorize(ctx, app, requests)
+	}
+}
+
 func (s *Server) renew(app *application) {
 	defer s.done.Done()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -374,9 +404,8 @@ func (s *Server) renew(app *application) {
 		for active < renewalWorkers {
 			batch, next := s.due(app, time.Now())
 			if len(batch) == 0 {
-				if delay := time.Until(next); !next.IsZero() && delay < s.cfg.RefreshInterval {
-					// Short leases can need renewal between maintenance ticks.
-					timer.Reset(delay)
+				if !next.IsZero() {
+					timer.Reset(time.Until(next))
 					renewAt = timer.C
 				}
 				break
@@ -399,7 +428,7 @@ func (s *Server) renewWorker(ctx context.Context, app *application, work <-chan 
 			for i, take := range batch {
 				requests[i] = take.request
 			}
-			start, decisions, err := s.authorize(ctx, app, requests)
+			start, decisions, err := s.authorizeRenewal(ctx, app, requests)
 			s.finishRenewal(batch, start, decisions, err)
 			finished <- struct{}{}
 		}
@@ -419,8 +448,12 @@ func (s *Server) due(app *application, now time.Time) ([]renewal, time.Time) {
 			if sub.closed || sub.refreshing || sub.socket.retry {
 				continue
 			}
-			if now.Before(sub.refreshAt) {
-				next = deadlineBefore(next, sub.refreshAt)
+			if sub.preciseRefresh {
+				if now.Before(sub.refreshAt) {
+					next = deadlineBefore(next, sub.refreshAt)
+					continue
+				}
+			} else if sub.refreshAt.After(app.renewThrough) {
 				continue
 			}
 			sub.refreshing = true
@@ -468,9 +501,8 @@ func (s *Server) applyRenewal(take renewal, start time.Time, decision AccessDeci
 			sub.socket.requestRetry()
 			return false
 		}
-		generationChanged := decision.Generation != sub.generation
 		s.setGrant(sub, start, decision)
-		if generationChanged {
+		if sub.version != take.version {
 			sub.resumeEvents(take.version)
 		}
 		return true
@@ -490,6 +522,7 @@ func (s *Server) pauseForRetry(sub *subscription, now time.Time) {
 		delay = time.Second
 	}
 	sub.refreshAt = now.Add(max(s.cfg.RefreshInterval, delay))
+	sub.preciseRefresh = false
 }
 
 type eventRenewal struct {
@@ -567,7 +600,7 @@ func (s *Server) renewForEvent(ctx context.Context, app *application, eventStart
 	for i, check := range checks {
 		requests[i] = check.channel.request
 	}
-	start, decisions, err := s.authorize(ctx, app, requests)
+	start, decisions, err := s.authorizeRenewal(ctx, app, requests)
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {

@@ -60,6 +60,7 @@ type subscription struct {
 	version        uint64
 	deadline       time.Time
 	refreshAt      time.Time
+	preciseRefresh bool
 	paused         bool
 	refreshing     bool
 	overflow       bool

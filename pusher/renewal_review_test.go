@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -233,4 +234,163 @@ func TestAlignedSubscriptionsRenewBeforeTheirDeadline(t *testing.T) {
 		require.Equal(t, subscribers, live, "all subscriptions must survive crossing the original deadline")
 		require.EqualValues(t, subscribers, checked.Load(), "each subscription renewed once")
 	})
+}
+
+func TestStaggeredOrdinaryChannelGrantsRenewInBatches(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		const subscriptions = 100
+		const ttl = time.Minute
+		var calls, checked atomic.Int64
+		s := newHTTPPolicyTestServer(t, func(_ context.Context, requests []AccessRequest) ([]AccessDecision, error) {
+			calls.Add(1)
+			checked.Add(int64(len(requests)))
+			decisions := make([]AccessDecision, len(requests))
+			for i := range decisions {
+				decisions[i] = AccessDecision{Allowed: true, Generation: 2, TTL: ttl, CheckEvent: true}
+			}
+			return decisions, nil
+		})
+		app := s.byID[reviewApp]
+		initial := AccessDecision{Allowed: true, Generation: 1, TTL: ttl, CheckEvent: true}
+		for i := range subscriptions {
+			s.mu.Lock()
+			sub := addPolicyTestSubscription(app, reviewPrivate, "1."+strconv.Itoa(i), true)
+			s.setGrant(sub, time.Now(), initial)
+			s.mu.Unlock()
+			time.Sleep(s.cfg.RefreshInterval / subscriptions)
+		}
+
+		time.Sleep(ttl)
+		synctest.Wait()
+		s.mu.Lock()
+		var live int
+		for _, sub := range app.channels[reviewPrivate].subscriptions {
+			if sub.generation == 2 && sub.canDeliver(time.Now()) {
+				live++
+			}
+		}
+		s.mu.Unlock()
+		require.Equal(t, subscriptions, live, "all subscriptions must survive crossing their original deadlines")
+		require.EqualValues(t, subscriptions, checked.Load(), "each subscription renewed once")
+		require.LessOrEqual(t, calls.Load(), int64(2), "one maintenance interval of ordinary grants fits in two batches")
+	})
+}
+
+type renewalLimitAction int
+
+const (
+	releaseRenewalSlot renewalLimitAction = iota
+	cancelRenewalCaller
+	shutDownWhileWaiting
+)
+
+func TestPublicationRenewalSharesBackgroundLimit(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		action renewalLimitAction
+	}{
+		{name: "proceeds when a renewal finishes", action: releaseRenewalSlot},
+		{name: "caller cancels while all renewal slots are full", action: cancelRenewalCaller},
+		{name: "server shuts down while all renewal slots are full", action: shutDownWhileWaiting},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				testPublicationRenewalLimit(t, tc.action)
+			})
+		})
+	}
+}
+
+func testPublicationRenewalLimit(t *testing.T, action renewalLimitAction) {
+	t.Helper()
+	const limit = 8
+	const target = "private-update"
+	var background, stoppedBackground, eventChecks, eventRenewals atomic.Int64
+	release := make(chan struct{}, 1)
+	finishCanceled := make(chan struct{})
+	finishCanceledRenewals := sync.OnceFunc(func() { close(finishCanceled) })
+	defer finishCanceledRenewals()
+	s := newHTTPPolicyTestServer(t, func(ctx context.Context, requests []AccessRequest) ([]AccessDecision, error) {
+		switch {
+		case requests[0].Event != nil:
+			eventChecks.Add(1)
+		case requests[0].Channel == target:
+			eventRenewals.Add(1)
+		default:
+			background.Add(1)
+			defer background.Add(-1)
+			select {
+			case <-release:
+			case <-ctx.Done():
+				stoppedBackground.Add(1)
+				<-finishCanceled
+				return nil, ctx.Err()
+			}
+		}
+		decisions := make([]AccessDecision, len(requests))
+		for i := range decisions {
+			decisions[i] = AccessDecision{Allowed: true, Generation: 2, TTL: time.Minute, CheckEvent: true}
+		}
+		return decisions, nil
+	})
+	app := s.byID[reviewApp]
+	s.mu.Lock()
+	for i := range limit * batchSize {
+		sub := addPolicyTestSubscription(app, reviewPrivate, "1."+strconv.Itoa(i), true)
+		sub.scheduleAuthorization(1, time.Now())
+	}
+	sub := addPolicyTestSubscription(app, target, "2.1", true)
+	s.mu.Unlock()
+	notify(app.wake)
+	synctest.Wait()
+	require.EqualValues(t, limit, background.Load())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	event := Event{Name: reviewEvent, Data: "{}"}
+	published := make(chan error, 1)
+	go func() { published <- s.Publish(ctx, reviewApp, []string{target}, event, "") }()
+	synctest.Wait()
+	require.EqualValues(t, 1, eventChecks.Load(), "the event lookup has its own authorization path")
+	require.Zero(t, eventRenewals.Load(), "the publication must wait for a channel renewal slot")
+	require.Empty(t, published)
+
+	shutdown := make(chan error, 1)
+	switch action {
+	case releaseRenewalSlot:
+		release <- struct{}{}
+	case cancelRenewalCaller:
+		cancel()
+	case shutDownWhileWaiting:
+		go func() { shutdown <- s.Shutdown(t.Context()) }()
+	}
+	synctest.Wait()
+	require.Len(t, published, 1, "the publication must finish after a slot opens or its context is canceled")
+	require.NoError(t, <-published)
+
+	switch action {
+	case releaseRenewalSlot:
+		require.EqualValues(t, limit-1, background.Load())
+		require.EqualValues(t, 1, eventRenewals.Load())
+		f, ok := s.takeFrame(sub.socket)
+		require.True(t, ok)
+		require.Contains(t, string(f.payload), event.Name)
+	case cancelRenewalCaller:
+		require.EqualValues(t, limit, background.Load())
+		require.Zero(t, eventRenewals.Load())
+		require.False(t, sub.refreshing)
+		require.Empty(t, sub.socket.queue)
+	case shutDownWhileWaiting:
+		require.EqualValues(t, limit, background.Load())
+		require.EqualValues(t, limit, stoppedBackground.Load(), "shutdown must cancel all held renewals")
+		require.Zero(t, eventRenewals.Load())
+		require.Empty(t, shutdown, "shutdown must join the held renewals")
+		finishCanceledRenewals()
+		synctest.Wait()
+		require.Len(t, shutdown, 1)
+		require.NoError(t, <-shutdown)
+	}
 }

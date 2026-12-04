@@ -90,3 +90,86 @@ func TestEventDecisionWaitsForConcurrentChannelRenewal(t *testing.T) {
 		})
 	}
 }
+
+func TestChannelRenewalCompletesBeforeEventDecision(t *testing.T) {
+	t.Parallel()
+	const eventTTL = time.Second
+	for _, tc := range []struct {
+		name          string
+		channelGen    uint64
+		eventGen      uint64
+		checkEvent    bool
+		eventDelay    time.Duration
+		revokeSession bool
+		wantDelivery  bool
+	}{
+		{name: "matching grant", channelGen: 2, eventGen: 2, checkEvent: true, wantDelivery: true},
+		{name: "new generation disables event checks", channelGen: 2, eventGen: 2, wantDelivery: true},
+		{name: "same generation disables event checks", channelGen: 1, eventGen: 1, wantDelivery: true},
+		{name: "obsolete generation", channelGen: 2, eventGen: 1, checkEvent: true},
+		{name: "expired event", channelGen: 2, eventGen: 2, checkEvent: true, eventDelay: eventTTL},
+		{name: "same-generation session invalidation", channelGen: 2, eventGen: 2, checkEvent: true, revokeSession: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				const first, second = "before-channel-grant", "after-channel-grant"
+				release := make(chan struct{})
+				s, app := newPolicyTestServer(t, func(ctx context.Context, req []AccessRequest) ([]AccessDecision, error) {
+					event := req[0].Event
+					if event == nil {
+						return nil, ErrInvalid
+					}
+					decision := AccessDecision{Allowed: true, Generation: 2, TTL: time.Minute}
+					if event.Name == first {
+						select {
+						case <-release:
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						}
+						decision.Generation = tc.eventGen
+						decision.TTL = eventTTL
+					}
+					return []AccessDecision{decision}, nil
+				})
+				sub := addPolicyTestSubscription(app, reviewPrivate, "1.1", true)
+				channels := []string{reviewPrivate}
+				published := make(chan error, 1)
+				go func() {
+					published <- s.Publish(t.Context(), reviewApp, channels, Event{Name: first, Data: "{}"}, "")
+				}()
+				synctest.Wait()
+				require.Len(t, sub.socket.queue, 1)
+				finishGrant := func() {
+					sub.refreshing = true
+					refresh := renewal{sub: sub, version: sub.version, request: sub.request(nil)}
+					s.finishRenewal([]renewal{refresh}, time.Now(), []AccessDecision{{
+						Allowed: true, Generation: tc.channelGen, TTL: time.Minute, CheckEvent: tc.checkEvent,
+					}}, nil)
+				}
+				finishGrant()
+				if tc.revokeSession {
+					require.NoError(t, s.Invalidate(Invalidation{AppID: reviewApp, SessionRef: sub.binding.SessionRef}))
+					finishGrant()
+				}
+				require.NoError(t, s.Publish(t.Context(), reviewApp, channels, Event{Name: second, Data: "{}"}, ""))
+				if !tc.revokeSession {
+					_, ok := s.takeFrame(sub.socket)
+					require.False(t, ok, "the approved second event must wait for the first check")
+				}
+				time.Sleep(tc.eventDelay)
+				close(release)
+				require.NoError(t, <-published)
+				if tc.wantDelivery {
+					f, ok := s.takeFrame(sub.socket)
+					require.True(t, ok)
+					require.Equal(t, encode(first, reviewPrivate, "{}"), f.payload)
+				}
+				f, ok := s.takeFrame(sub.socket)
+				require.True(t, ok)
+				require.Equal(t, encode(second, reviewPrivate, "{}"), f.payload)
+				require.Empty(t, sub.socket.queue)
+			})
+		})
+	}
+}

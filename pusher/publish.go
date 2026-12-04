@@ -314,12 +314,16 @@ func (f frame) policyStale(now time.Time) bool {
 		(!f.pending.until.IsZero() && !now.Before(f.pending.until)))
 }
 
-// resumeEvents revalidates the queued decisions after a fresh channel grant.
-// The slot's version must still match the authorization that requested it.
+// resumeEvents preserves unresolved checks across a change to a valid channel
+// grant and releases positive checks for the newly granted generation.
+// A slot fenced by an invalidation or failed grant still has its old version.
 func (sub *subscription) resumeEvents(previousVersion uint64) {
 	for _, f := range sub.socket.queue {
 		slot := f.pending
-		if f.sub == sub && slot != nil && slot.waitingGeneration == sub.generation && slot.version == previousVersion {
+		if f.sub != sub || slot == nil || slot.version != previousVersion {
+			continue
+		}
+		if slot.until.IsZero() || (slot.waitingGeneration != 0 && slot.waitingGeneration == sub.generation) {
 			slot.version = sub.version
 			slot.waitingGeneration = 0
 		}

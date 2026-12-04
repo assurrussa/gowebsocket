@@ -147,6 +147,8 @@ type application struct {
 	sessionFloors   map[string]uint64
 	wake            chan struct{}
 	maintenance     chan struct{}
+	renewalSlots    chan struct{}
+	renewThrough    time.Time // Latest maintenance tick eligible for ordinary renewals.
 }
 
 type channel struct {
@@ -272,6 +274,7 @@ func (s *Server) addApp(settings App) error {
 		sessionRefs:     make(map[string]map[*subscription]struct{}),
 		principalFloors: make(map[string]uint64), sessionFloors: make(map[string]uint64),
 		wake: make(chan struct{}, 1), maintenance: make(chan struct{}, 1),
+		renewalSlots: make(chan struct{}, renewalWorkers),
 	}
 	s.byID[settings.ID], s.byKey[settings.Key] = app, app
 	return nil
