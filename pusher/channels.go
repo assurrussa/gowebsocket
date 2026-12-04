@@ -86,7 +86,7 @@ func (s *Server) subscribe(ctx context.Context, c *socket, params channelCommand
 		return errRetrySubscription
 	}
 	if existing := c.subs[sub.name]; existing != nil {
-		if existing.userID != "" {
+		if existing.userID != "" && existing.topic != nil {
 			s.prunePresence(existing.topic, time.Now())
 		}
 		err := s.duplicate(existing, sub.userID)
@@ -193,7 +193,7 @@ func (s *Server) prunePresence(topic *channel, now time.Time) {
 		before := len(topic.subscriptions)
 		for _, member := range topic.subscriptions {
 			if member.overflow || (!member.deadline.IsZero() && !now.Before(member.deadline)) {
-				s.remove(member)
+				s.suspend(member)
 			}
 		}
 		if len(topic.subscriptions) == before {
@@ -240,21 +240,27 @@ func (s *Server) remove(sub *subscription) {
 		return
 	}
 	sub.closed = true
-	c, topic := sub.socket, sub.topic
+	c := sub.socket
 	delete(c.subs, sub.name)
 	// An active subscription has already consumed its binding. Any new
 	// registration here can belong to a later subscribe on the same socket.
-	delete(topic.subscriptions, c)
 	if !sub.writing {
 		c.app.index(sub, false)
 	}
+	s.detach(sub)
+}
+
+func (s *Server) detach(sub *subscription) {
+	c, topic := sub.socket, sub.topic
+	if topic == nil {
+		return
+	}
+	delete(topic.subscriptions, c)
 	c.dropSubscriptionFrames(sub)
 	notify(c.wake)
 	if len(topic.subscriptions) == 0 {
 		delete(c.app.channels, sub.name)
-		return
-	}
-	if sub.userID != "" {
+	} else if sub.userID != "" {
 		member := topic.members[sub.userID]
 		member.count--
 		if member.count == 0 {
@@ -262,6 +268,7 @@ func (s *Server) remove(sub *subscription) {
 			s.presenceUpdate(sub, "pusher_internal:member_removed", map[string]any{"user_id": sub.userID})
 		}
 	}
+	sub.topic = nil
 }
 
 func (s *Server) presenceUpdate(sub *subscription, event string, data map[string]any) {
@@ -299,8 +306,7 @@ func (s *Server) queueFrame(c *socket, f frame, retryOnFull bool) bool {
 		if f.sub != nil && f.sub.paused {
 			c.overflowSubscription(f.sub)
 		} else if retryOnFull {
-			c.retry = true
-			notify(c.wake)
+			c.requestRetry()
 		}
 		return false
 	}

@@ -13,6 +13,126 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestSuspendedSubscriptionRecoversOnlyWithFreshGrant(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name          string
+		queuePressure bool
+		denied        bool
+	}{
+		{name: "expired"},
+		{name: "overflowed", queuePressure: true},
+		{name: "denied after expiry", denied: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			synctest.Test(t, func(t *testing.T) {
+				testSuspendedRecovery(t, tc.queuePressure, tc.denied)
+			})
+		})
+	}
+}
+
+func testSuspendedRecovery(t *testing.T, queuePressure, denied bool) {
+	t.Helper()
+	const room = "presence-recovery"
+	var offline atomic.Bool
+	var deny atomic.Bool
+	s, err := New(Config{
+		MaxQueuedMessages: 2, Apps: []App{{
+			ID: reviewApp, Key: reviewKey, Secret: reviewSecret, Protected: true,
+			Authorize: func(_ context.Context, requests []AccessRequest) ([]AccessDecision, error) {
+				if offline.Load() {
+					return nil, ErrUnavailable
+				}
+				decisions := make([]AccessDecision, len(requests))
+				for i := range decisions {
+					decisions[i] = AccessDecision{Allowed: !deny.Load(), TTL: 2 * time.Second, Generation: 1}
+				}
+				return decisions, nil
+			},
+		}},
+	})
+	require.NoError(t, err)
+	defer func() { require.NoError(t, s.Shutdown(t.Context())) }()
+	app := s.byID[reviewApp]
+	c := writerSocket(s, app, "1.2")
+	c.stop = func() {}
+	peer := writerSocket(s, app, "2.3")
+	func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		app.sockets[c.id] = c
+		require.NoError(t, s.join(&subscription{socket: peer, name: room, userID: "observer"}))
+	}()
+	member := `{"user_id":"subscriber"}`
+	require.NoError(t, s.Register(Binding{
+		AppID: reviewApp, SocketID: c.id, Channel: room, Principal: "subscriber",
+		SessionRef: "recovery-test-session", PresenceUserID: "subscriber", Generation: 1,
+	}))
+	auth := reviewKey + ":" + string(sign(reviewSecret, c.id+":"+room+":"+member))
+	require.NoError(t, s.subscribe(t.Context(), c, channelCommand{Channel: room, Auth: auth, ChannelData: member}))
+	require.NoError(t, s.subscribe(t.Context(), c, channelCommand{Channel: reviewPublic}))
+	for _, sock := range []*socket{c, peer} {
+		for range 2 {
+			_, ok := s.takeFrame(sock)
+			require.True(t, ok)
+		}
+	}
+
+	offline.Store(true)
+	publish := func(channelName, eventName string) {
+		require.NoError(t, s.Publish(t.Context(), reviewApp, []string{channelName}, Event{Name: eventName, Data: "{}"}, ""))
+	}
+	if queuePressure {
+		time.Sleep(1100 * time.Millisecond)
+		synctest.Wait()
+		require.True(t, c.subs[room].paused)
+		for _, name := range []string{"queued-first", "queued-second"} {
+			publish(room, name)
+			f, ok := s.takeFrame(peer)
+			require.True(t, ok)
+			require.Contains(t, string(f.payload), name)
+		}
+	} else {
+		time.Sleep(3 * time.Second)
+	}
+	publish(reviewPublic, "still-public")
+	synctest.Wait()
+
+	require.Contains(t, c.subs, room, "the socket keeps a bounded slot for reauthorization")
+	require.Nil(t, c.subs[room].topic, "the suspended channel is out of fanout and presence")
+	require.False(t, c.retry)
+	require.NotContains(t, app.channels[room].members, "subscriber")
+	f, ok := s.takeFrame(peer)
+	require.True(t, ok)
+	require.Contains(t, string(f.payload), "pusher_internal:member_removed")
+	f, ok = s.takeFrame(c)
+	require.True(t, ok)
+	require.Contains(t, string(f.payload), "still-public")
+
+	publish(room, "during-outage")
+	f, ok = s.takeFrame(peer)
+	require.True(t, ok)
+	require.Contains(t, string(f.payload), "during-outage")
+	_, ok = s.takeFrame(c)
+	require.False(t, ok)
+
+	deny.Store(denied)
+	offline.Store(false)
+	time.Sleep(2 * time.Second)
+	synctest.Wait()
+	_, ok = s.takeFrame(peer)
+	require.False(t, ok, "no duplicate departure or rejoin from the old socket")
+	if denied {
+		require.NotContains(t, c.subs, room)
+		require.False(t, c.retry)
+		return
+	}
+	require.True(t, c.retry)
+	require.ErrorIs(t, c.writeFrame(&recordingWriter{}), errRetrySocket)
+}
+
 func TestAlignedSubscriptionsRenewBeforeTheirDeadline(t *testing.T) {
 	t.Parallel()
 	synctest.Test(t, func(t *testing.T) {

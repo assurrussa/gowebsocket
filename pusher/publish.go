@@ -334,8 +334,8 @@ func (s *Server) admitPublication(
 	count := 0
 	if app.settings.Protected {
 		for _, ch := range channels {
-			for conn, sub := range ch.topic.subscriptions {
-				if sub.checkEvent && !sub.paused && publicationEligible(sub, conn.id, exceptSocket, now) {
+			for _, sub := range ch.topic.subscriptions {
+				if sub.checkEvent && !sub.paused && publicationEligible(sub, exceptSocket, now) {
 					count++
 					if count > maxPolicyPublicationRecipients || s.policyPublications >= maxConcurrentPolicyPublications {
 						return nil, ErrUnavailable
@@ -367,8 +367,8 @@ func (s *Server) queuePublication(
 	pending := make([]eventCandidate, 0, count)
 	for _, ch := range channels {
 		var payload []byte
-		for conn, sub := range ch.topic.subscriptions {
-			if !publicationEligible(sub, conn.id, exceptSocket, now) || sub.checkEvent && sub.paused {
+		for _, sub := range ch.topic.subscriptions {
+			if !publicationEligible(sub, exceptSocket, now) || sub.checkEvent && sub.paused {
 				continue
 			}
 			if payload == nil {
@@ -378,7 +378,7 @@ func (s *Server) queuePublication(
 			if sub.checkEvent {
 				f.pending = &pendingPublication{version: sub.version}
 			}
-			if s.enqueue(conn, f) && f.pending != nil {
+			if s.enqueue(sub.socket, f) && f.pending != nil {
 				pending = append(pending, eventCandidate{sub: sub, slot: f.pending})
 			}
 		}
@@ -401,7 +401,8 @@ func (s *Server) discardUnapproved(work []eventCandidate) {
 	}
 }
 
-func publicationEligible(sub *subscription, socketID, exceptSocket string, now time.Time) bool {
-	return socketID != exceptSocket && !sub.closed && !sub.overflow &&
+func publicationEligible(sub *subscription, exceptSocket string, now time.Time) bool {
+	sock := sub.socket
+	return sock.id != exceptSocket && !sock.closed && !sock.retry && !sub.closed && !sub.overflow &&
 		(sub.deadline.IsZero() || now.Before(sub.deadline))
 }

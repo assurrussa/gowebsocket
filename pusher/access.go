@@ -297,14 +297,26 @@ func (s *Server) maintain(app *application) {
 				}
 			}
 			for _, sub := range sock.subs {
-				if sub.overflow || (!sub.deadline.IsZero() && !now.Before(sub.deadline)) {
-					s.remove(sub)
+				if sub.topic != nil && (sub.overflow || (!sub.deadline.IsZero() && !now.Before(sub.deadline))) {
+					s.suspend(sub)
 				}
 			}
 		}
 		s.mu.Unlock()
 		notify(app.wake)
 	}
+}
+
+// suspend ends fanout and presence immediately. The subscription still occupies
+// its existing socket slot and can be checked by the regular renewal workers.
+func (s *Server) suspend(sub *subscription) {
+	if sub.binding.Principal == "" {
+		s.remove(sub)
+		return
+	}
+	sub.paused = true
+	s.detach(sub)
+	notify(sub.socket.app.wake)
 }
 
 // Renewing one app in parallel allows a burst of aligned leases to fit in
@@ -373,7 +385,7 @@ func (s *Server) due(app *application, now time.Time) []renewal {
 	due := make([]renewal, 0, batchSize)
 	for _, subs := range app.principals {
 		for sub := range subs {
-			if sub.closed || sub.refreshing || sub.overflow || now.Before(sub.refreshAt) || !now.Before(sub.deadline) {
+			if sub.closed || sub.refreshing || sub.socket.retry || now.Before(sub.refreshAt) {
 				continue
 			}
 			sub.refreshing = true
@@ -402,13 +414,12 @@ func (s *Server) finishRenewal(work []renewal, start time.Time, decisions []Acce
 func (s *Server) applyRenewal(take renewal, start time.Time, decision AccessDecision, err error) bool {
 	sub := take.sub
 	sub.refreshing = false
-	if sub.closed || take.version != sub.version {
+	if sub.closed || sub.socket.retry || take.version != sub.version {
 		return false
 	}
 	now := time.Now()
-	if !now.Before(sub.deadline) {
-		s.remove(sub)
-		return false
+	if sub.topic != nil && (sub.overflow || !now.Before(sub.deadline)) {
+		s.suspend(sub)
 	}
 	switch {
 	case err != nil || decision.Unavailable || decision.Generation < sub.minGeneration:
@@ -416,6 +427,12 @@ func (s *Server) applyRenewal(take renewal, start time.Time, decision AccessDeci
 	case !decision.Allowed:
 		s.remove(sub)
 	case s.validChannelGrant(decision, sub.minGeneration, start):
+		if sub.topic == nil {
+			// Delivery and roster updates could have been missed. Stock Echo
+			// needs a new connection to rebuild its state from a fresh grant.
+			sub.socket.requestRetry()
+			return false
+		}
 		s.setGrant(sub, start, decision)
 		return true
 	default:
@@ -429,7 +446,11 @@ func (s *Server) pauseForRetry(sub *subscription, now time.Time) {
 		sub.paused = true
 		sub.version++
 	}
-	sub.refreshAt = now.Add(max(s.cfg.RefreshInterval, 250*time.Millisecond))
+	delay := 250 * time.Millisecond
+	if sub.topic == nil {
+		delay = time.Second
+	}
+	sub.refreshAt = now.Add(max(s.cfg.RefreshInterval, delay))
 }
 
 type eventRenewal struct {
@@ -538,7 +559,7 @@ func (s *Server) eventRequests(work []eventCandidate, event *Event) ([]eventCand
 	now := time.Now()
 	for _, take := range work {
 		sub := take.sub
-		if !take.slot.discarded && sub.version == take.slot.version && sub.canDeliver(now) {
+		if !take.slot.discarded && !sub.socket.retry && sub.version == take.slot.version && sub.canDeliver(now) {
 			pending = append(pending, take)
 			requests = append(requests, sub.request(event))
 		}

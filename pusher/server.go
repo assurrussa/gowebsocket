@@ -22,6 +22,7 @@ const (
 	batchSize               = 128
 	maxAudienceSize         = 100
 	maxNameBytes            = 200
+	longestSocketID         = "4294967295.4294967295" // socketID formats two uint32 values.
 )
 
 var (
@@ -219,7 +220,16 @@ func validateConfig(cfg *Config) error {
 	if cfg.ActivityTimeout < time.Second || cfg.MaxEventBytes >= cfg.MaxQueuedBytes {
 		return fmt.Errorf("%w: activity timeout or event limit", ErrInvalid)
 	}
+	greetingSize := len(connectionEstablishedFrame(longestSocketID, cfg.ActivityTimeout))
+	if cfg.MaxQueuedBytes < greetingSize {
+		return fmt.Errorf("%w: MaxQueuedBytes must allow the %d-byte connection greeting", ErrInvalid, greetingSize)
+	}
 	return nil
+}
+
+func connectionEstablishedFrame(id string, activityTimeout time.Duration) []byte {
+	data := fmt.Sprintf(`{"socket_id":%q,"activity_timeout":%d}`, id, activityTimeout/time.Second)
+	return encode("pusher:connection_established", "", data)
 }
 
 func (s *Server) addApp(settings App) error {

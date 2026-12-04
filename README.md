@@ -28,6 +28,10 @@ cannot fit a ready frame. Echo reconnects with backoff and requests fresh grants
 for its channels. After a hard gateway rejection, reconnect before
 retrying that subscription. When the host returns an error from
 `/broadcasting/auth`, handle the error and retry the subscription in the app.
+If renewal cannot keep a subscription active, the gateway removes it from
+delivery and presence. It continues checking access and sends `4100` after
+a fresh grant so Echo can resubscribe and refresh its state. A definitive denial
+removes the affected subscription and leaves the other channels connected.
 Presence follows Pusher's limits of 100 distinct members, 1 KiB of user info
 and 128 characters per user ID. Cache channels, encrypted channels, whispers
 and multi-node channel distribution are outside this compatibility profile.

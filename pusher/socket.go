@@ -28,7 +28,7 @@ const (
 	presencePrefix  = "presence-"
 )
 
-var errRetrySocket = errors.New("pusher: outbound queue full")
+var errRetrySocket = errors.New("pusher: socket needs to resubscribe")
 
 type socket struct {
 	server     *Server
@@ -49,7 +49,7 @@ type socket struct {
 
 type subscription struct {
 	socket         *socket
-	topic          *channel
+	topic          *channel // nil after suspension or removal from fanout
 	name           string
 	userID         string
 	info           map[string]any
@@ -230,8 +230,7 @@ func (s *Server) openSocket(app *application, wsConn *ws.Conn, stop context.Canc
 	}
 	s.users++
 	app.sockets[id] = conn
-	handshake := fmt.Sprintf(`{"socket_id":%q,"activity_timeout":%d}`, id, s.cfg.ActivityTimeout/time.Second)
-	s.enqueue(conn, frame{payload: encode("pusher:connection_established", "", handshake)})
+	s.enqueue(conn, frame{payload: connectionEstablishedFrame(id, s.cfg.ActivityTimeout)})
 	return conn
 }
 
@@ -321,6 +320,12 @@ func (c *socket) closeForRetry(reason string) {
 	_ = c.ws.WriteControl(ws.CloseMessage, ws.FormatCloseMessage(closeRetryLater, reason), time.Now().Add(writeTimeout))
 }
 
+// requestRetry is called with the server mutex held.
+func (c *socket) requestRetry() {
+	c.retry = true
+	notify(c.wake)
+}
+
 func (c *socket) writeLoop(ctx context.Context) {
 	ticker := time.NewTicker(c.server.cfg.ActivityTimeout)
 	defer ticker.Stop()
@@ -335,7 +340,7 @@ func (c *socket) writeLoop(ctx context.Context) {
 		case <-c.wake:
 			if err := c.writeFrame(c.ws); err != nil {
 				if errors.Is(err, errRetrySocket) {
-					c.closeForRetry("outbound queue full")
+					c.closeForRetry("resubscribe required")
 				}
 				return
 			}

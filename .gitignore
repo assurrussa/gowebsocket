@@ -1,5 +1,6 @@
 .DS_Store
 .idea
+.openidea/
 .vscode
 __debug_*
 tmp/
