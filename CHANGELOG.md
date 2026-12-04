@@ -1,10 +1,22 @@
 # Changelog
 
-## Unreleased
+## v0.4.0 (2026-12-04)
+
+Added the embeddable Pusher v7 gateway and standalone command for Laravel
+Echo and Reverb publishers. The gateway supports public, private and presence
+channels, signed HTTP publication, and an optional host authorization service
+for expiring and revoking protected subscriptions. See the
+[supported profile](README.md#laravel-echo-and-pusher-channels).
+
+Keep newly published events eligible for per-event authorization while the
+gateway confirms a newer channel grant. Delivery waits for that grant, checks
+the event, and preserves publication order when both checks succeed.
 
 Removed the test-only `github.com/assurrussa/gologger` dependency by using the
 standard-library slog discard handler in historical handler tests. The public
 logger interface and runtime logging behavior are unchanged.
+
+## v0.3.0 (2026-10-03)
 
 Added `HTTPHandler.ServeHTTP` for standard-library `net/http` routers and
 `WithNetHTTPUserIDExtractor` for explicit, verified identity before upgrade.

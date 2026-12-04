@@ -333,7 +333,13 @@ func (sub *subscription) rebasePendingEvents(previousVersion, confirmedGeneratio
 func (c eventCandidate) canCheck(now time.Time) bool {
 	sub := c.sub
 	return !c.slot.discarded && sub.version == c.slot.version && sub.topic != nil &&
-		publicationEligible(sub, "", now) && (!sub.paused || sub.eventRenewing)
+		publicationEligible(sub, "", now) && sub.acceptsEventCheck()
+}
+
+// A generation observed by an event check pauses writes until the channel
+// confirms it. New events can still reserve a slot and run their own checks.
+func (sub *subscription) acceptsEventCheck() bool {
+	return !sub.paused || sub.eventRenewing
 }
 
 // Discover the size of the policy audience and reserve space for it before
@@ -362,7 +368,7 @@ func (s *Server) admitPublication(
 	if app.settings.Protected {
 		for _, ch := range channels {
 			for _, sub := range ch.topic.subscriptions {
-				if sub.checkEvent && !sub.paused && publicationEligible(sub, exceptSocket, now) {
+				if sub.checkEvent && publicationEligible(sub, exceptSocket, now) {
 					count++
 					if count > maxPolicyPublicationRecipients || s.policyPublications >= maxConcurrentPolicyPublications {
 						return nil, ErrUnavailable
@@ -393,7 +399,7 @@ func (s *Server) queuePublication(
 	for _, ch := range channels {
 		var payload []byte
 		for _, sub := range ch.topic.subscriptions {
-			if !publicationEligible(sub, exceptSocket, now) || sub.checkEvent && sub.paused {
+			if !publicationEligible(sub, exceptSocket, now) {
 				continue
 			}
 			if payload == nil {
@@ -429,5 +435,5 @@ func (s *Server) discardUnapproved(work []eventCandidate) {
 func publicationEligible(sub *subscription, exceptSocket string, now time.Time) bool {
 	sock := sub.socket
 	return sock.id != exceptSocket && !sock.closed && !sock.retry && !sub.closed && !sub.overflow &&
-		(sub.deadline.IsZero() || now.Before(sub.deadline))
+		(sub.deadline.IsZero() || now.Before(sub.deadline)) && (!sub.checkEvent || sub.acceptsEventCheck())
 }
