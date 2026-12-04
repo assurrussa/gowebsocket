@@ -188,6 +188,7 @@ type overlappingPublicationCase struct {
 	channelFirst     bool
 	waitingForBatch  bool
 	duringRenewal    bool
+	denySecond       bool
 	fullQueue        bool
 	revoke           bool
 	newerChannel     bool
@@ -205,6 +206,10 @@ func TestOverlappingHTTPPublicationsAcrossEventGenerationChange(t *testing.T) {
 		{name: "first decision after renewal", channelFirst: true, want: ordered, wantRenewalFloor: []uint64{2}},
 		{name: "first check starts during renewal", waitingForBatch: true, want: ordered, wantRenewalFloor: []uint64{2}},
 		{name: "new publication during renewal", duringRenewal: true, want: ordered, wantRenewalFloor: []uint64{2}},
+		{
+			name: "second publication denied during renewal", duringRenewal: true, denySecond: true,
+			want: []string{overlappingFirst}, wantRenewalFloor: []uint64{2},
+		},
 		{
 			name: "invalidation after new publication during renewal", duringRenewal: true, revoke: true,
 			wantRenewalFloor: []uint64{2, 2},
@@ -229,15 +234,17 @@ func TestOverlappingHTTPPublicationsAcrossEventGenerationChange(t *testing.T) {
 }
 
 type overlappingAuthority struct {
-	scenario       overlappingPublicationCase
-	releaseFirst   chan struct{}
-	releaseChannel chan struct{}
-	renewalFloors  []uint64
+	scenario           overlappingPublicationCase
+	releaseFirst       chan struct{}
+	releaseChannel     chan struct{}
+	renewalFloors      []uint64
+	deniedSecondChecks int
 }
 
 func (a *overlappingAuthority) authorize(ctx context.Context, requests []AccessRequest) ([]AccessDecision, error) {
 	req := requests[0]
 	generation := uint64(2)
+	allowed := true
 	switch {
 	case req.Event == nil:
 		a.renewalFloors = append(a.renewalFloors, req.MinGeneration)
@@ -266,10 +273,13 @@ func (a *overlappingAuthority) authorize(ctx context.Context, requests []AccessR
 		} else {
 			generation = max(generation, a.scenario.firstGeneration)
 		}
+	case req.Event.Name == overlappingSecond && a.scenario.denySecond:
+		a.deniedSecondChecks++
+		allowed = false
 	}
 	decisions := make([]AccessDecision, len(requests))
 	for i := range decisions {
-		decisions[i] = AccessDecision{Allowed: true, Generation: generation, TTL: time.Minute, CheckEvent: true}
+		decisions[i] = AccessDecision{Allowed: allowed, Generation: generation, TTL: time.Minute, CheckEvent: true}
 	}
 	return decisions, nil
 }
@@ -310,8 +320,11 @@ func checkOverlappingHTTPPublications(t *testing.T, tc overlappingPublicationCas
 	publishReviewHTTP(t, s, overlappingSecond)
 	synctest.Wait()
 	require.Equal(t, []uint64{2}, authority.renewalFloors)
+	if tc.denySecond {
+		require.Equal(t, 1, authority.deniedSecondChecks, "the second event must be checked while the channel check is pending")
+	}
 	wantQueued := 2
-	if tc.fullQueue {
+	if tc.fullQueue || tc.denySecond {
 		wantQueued = 1
 	}
 	require.Len(t, sub.socket.queue, wantQueued)
