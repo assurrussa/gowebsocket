@@ -70,12 +70,16 @@ func TestPolicyAudienceLimitBeforeAnyEnqueue(t *testing.T) {
 		return nil, ErrUnavailable
 	})
 	public := addPolicyTestSubscription(app, reviewPublic, "1.1", false)
-	for i := range maxPolicyPublicationRecipients + 1 {
+	for i := range maxPolicyPublicationRecipients {
 		addPolicyTestSubscription(app, reviewPrivate, strconv.Itoa(i)+".2", true)
 	}
+	renewing := addPolicyTestSubscription(app, reviewPrivate, "1.3", true)
+	renewing.paused = true
+	renewing.eventRenewing = true
 	require.ErrorIs(t, s.Publish(t.Context(), reviewApp, []string{reviewPublic, reviewPrivate},
 		Event{Name: reviewEvent, Data: "{}"}, ""), ErrUnavailable)
 	require.Empty(t, public.socket.queue)
+	require.Empty(t, renewing.socket.queue)
 	require.Zero(t, s.policyPublications)
 	require.Zero(t, calls)
 }

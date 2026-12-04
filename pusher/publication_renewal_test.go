@@ -5,6 +5,7 @@ import (
 	"context"
 	"net/http"
 	"strconv"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -186,6 +187,8 @@ type overlappingPublicationCase struct {
 	name             string
 	channelFirst     bool
 	waitingForBatch  bool
+	duringRenewal    bool
+	fullQueue        bool
 	revoke           bool
 	newerChannel     bool
 	firstGeneration  uint64
@@ -201,6 +204,15 @@ func TestOverlappingHTTPPublicationsAcrossEventGenerationChange(t *testing.T) {
 		{name: "first decision during renewal", want: ordered, wantRenewalFloor: []uint64{2}},
 		{name: "first decision after renewal", channelFirst: true, want: ordered, wantRenewalFloor: []uint64{2}},
 		{name: "first check starts during renewal", waitingForBatch: true, want: ordered, wantRenewalFloor: []uint64{2}},
+		{name: "new publication during renewal", duringRenewal: true, want: ordered, wantRenewalFloor: []uint64{2}},
+		{
+			name: "invalidation after new publication during renewal", duringRenewal: true, revoke: true,
+			wantRenewalFloor: []uint64{2, 2},
+		},
+		{
+			name: "full queue during renewal", duringRenewal: true, fullQueue: true,
+			want: []string{overlappingFirst}, wantRenewalFloor: []uint64{2},
+		},
 		{name: "explicit session invalidation", revoke: true, channelFirst: true, wantRenewalFloor: []uint64{2, 2}},
 		{name: "grant skips event generation", newerChannel: true, channelFirst: true, wantRenewalFloor: []uint64{2}},
 		{
@@ -271,6 +283,9 @@ func checkOverlappingHTTPPublications(t *testing.T, tc overlappingPublicationCas
 	app := s.byID[reviewApp]
 	s.mu.Lock()
 	sub := addPolicyTestSubscription(app, reviewPrivate, "1.1", true)
+	if tc.fullQueue {
+		s.cfg.MaxQueuedMessages = 1
+	}
 	if tc.waitingForBatch {
 		for i := range batchSize {
 			addPolicyTestSubscription(app, firstBatchChannel, strconv.Itoa(i)+".2", true)
@@ -284,11 +299,24 @@ func checkOverlappingHTTPPublications(t *testing.T, tc overlappingPublicationCas
 	} else {
 		publishReviewHTTP(t, s, overlappingFirst)
 	}
+	releaseFirst := sync.OnceFunc(func() { close(authority.releaseFirst) })
+	if tc.duringRenewal {
+		releaseFirst()
+		synctest.Wait()
+		require.Equal(t, []uint64{2}, authority.renewalFloors, "the channel check must start before publication two")
+		require.True(t, sub.eventRenewing)
+	}
 	synctest.Wait()
 	publishReviewHTTP(t, s, overlappingSecond)
 	synctest.Wait()
 	require.Equal(t, []uint64{2}, authority.renewalFloors)
-	require.Len(t, sub.socket.queue, 2)
+	wantQueued := 2
+	if tc.fullQueue {
+		wantQueued = 1
+	}
+	require.Len(t, sub.socket.queue, wantQueued)
+	require.False(t, sub.overflow)
+	require.False(t, sub.socket.retry)
 	_, ok := s.takeFrame(sub.socket)
 	require.False(t, ok, "no event can pass the pending channel check")
 
@@ -305,9 +333,9 @@ func checkOverlappingHTTPPublications(t *testing.T, tc overlappingPublicationCas
 		}
 		_, ok := s.takeFrame(sub.socket)
 		require.False(t, ok, "the second event cannot bypass the unresolved first")
-		close(authority.releaseFirst)
+		releaseFirst()
 	} else {
-		close(authority.releaseFirst)
+		releaseFirst()
 		synctest.Wait()
 		close(authority.releaseChannel)
 	}
