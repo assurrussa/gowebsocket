@@ -8,6 +8,56 @@ Requires **Go 1.27.0+**; the development toolchain remains **Go 1.27.1**.
 This is not a durable broker, an authentication system or a distributed socket
 cluster. There is no offline delivery, acknowledgement, replay or deduplication.
 
+## Laravel Echo and Pusher channels
+
+Use [package `pusher`](pusher) to embed a Pusher v7 server in a Go application.
+Use [the `gowebsocket` command](cmd/gowebsocket) to run it as a separate process.
+Laravel Go publishes through its Reverb driver and Echo connects to the
+server address you configure. The supported profile is public, private and
+presence channels, with signed publication and source socket exclusion.
+The UUID API below remains available for applications with their own clients.
+
+An app can opt into protected subscriptions using the [control API](cmd/gowebsocket/README.md).
+The server owns subscriptions and checks authorization before delivery. A
+revoked channel stops receiving frames on the server, including in a quiet
+presence channel. Stock Echo retains its local channel state until it
+subscribes again or reconnects. Once the gateway receives a subscribe command,
+a temporary authorization failure or a full presence roster can trigger Pusher
+close code `4100`. The gateway also uses this code when a socket's writer queue
+cannot fit a ready frame. Echo reconnects with backoff and requests fresh grants
+for its channels. After a hard gateway rejection, reconnect before
+retrying that subscription. When the host returns an error from
+`/broadcasting/auth`, handle the error and retry the subscription in the app.
+If renewal cannot keep a subscription active, the gateway removes it from
+delivery and presence. It continues checking access and sends `4100` after
+a fresh grant so Echo can resubscribe and refresh its state. A definitive denial
+removes the affected subscription and leaves the other channels connected.
+Presence follows Pusher's limits of 100 distinct members, 1 KiB of user info
+and 128 characters per user ID. Cache channels, encrypted channels, whispers
+and multi-node channel distribution are outside this compatibility profile.
+
+The gateway checks content-dependent policies in batches of up to 128. It
+admits at most 10,000 subscriptions needing event authorization per publication
+and eight such publications across the server. It returns HTTP 503 before
+enqueueing any frames if either limit is exceeded. Signed HTTP publication
+returns `200 {}` after the gateway accepts the event for in-memory delivery.
+If the encoded frame exceeds the queue byte limit for any target channel,
+the gateway rejects the whole publication with HTTP 400.
+The gateway completes any event checks independently of the HTTP request
+and queues approved frames in publication order within each subscription.
+A failed check skips delivery to that batch. Under queue pressure a socket
+can drop frames awaiting policy without losing the subscription. With valid
+channel leases, publication continues independently of the event-check limit.
+Each app renews at most
+eight subscription batches in parallel, subject to the gateway's shared
+authorization concurrency limit.
+
+Resubscribe after a disconnect and reload the current state from the host API.
+A gateway restart can discard accepted events that it has yet to send.
+
+Use the [capacity runner](examples/capacity) to measure both cached channel
+permissions and batched event policies with a local standalone server.
+
 ## Run a complete example
 
 Fiber v3:
