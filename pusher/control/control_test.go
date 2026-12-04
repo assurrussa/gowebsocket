@@ -24,6 +24,22 @@ const (
 	tokenTwo = "example-test-only-token-for-app-two"
 )
 
+func TestInvalidationWaitsForACommittedWrite(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Leave room for the full WebSocket write budget and control overhead.
+		select {
+		case <-time.After(2100 * time.Millisecond):
+			w.WriteHeader(http.StatusNoContent)
+		case <-r.Context().Done():
+		}
+	}))
+	defer server.Close()
+	client, err := control.NewClient(server.URL, appOne, tokenOne)
+	require.NoError(t, err)
+	require.NoError(t, client.Invalidate(t.Context(), pusher.Invalidation{AppID: appOne, Principal: "member"}))
+}
+
 type registry struct {
 	mu            sync.Mutex
 	bindings      []pusher.Binding

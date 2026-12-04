@@ -2,7 +2,9 @@
 
 Run `go run ./cmd/gowebsocket -config /path/to/gowebsocket.json`. Keep the
 configuration file private. The command supports more than one application,
-with independent keys, secrets and service credentials.
+with independent keys, signing secrets and service credentials. Every signing
+secret and service token must be unique across all applications and roles and
+must differ from every public application key.
 
 ```json
 {
@@ -55,3 +57,7 @@ after a protected binding is registered.
 The queue endpoint reports current queued frames and bytes for the selected
 app and their high-water marks since process start. It excludes in-flight
 writes and kernel buffers.
+
+An invalidation pauses the affected subscriptions immediately. The control
+response can wait for an affected socket write already in progress.
+The Go control client allows up to five seconds for this operation.

@@ -28,7 +28,7 @@ func TestPausedSubscriptionCannotOverflowUnrelatedChannel(t *testing.T) {
 	require.Len(t, c.queue, 1)
 	require.Equal(t, 1, app.queue.QueuedFrames)
 	require.Equal(t, 3, app.queue.QueuedBytes)
-	f, _, ok := s.takeFrame(c)
+	f, ok := s.takeFrame(c)
 	require.True(t, ok)
 	require.Equal(t, "new", string(f.payload))
 	require.Zero(t, app.queue.QueuedFrames)

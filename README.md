@@ -21,10 +21,12 @@ An app can opt into protected subscriptions using the [control API](cmd/gowebsoc
 The server owns subscriptions and checks authorization before delivery. A
 revoked channel stops receiving frames on the server, including in a quiet
 presence channel. Stock Echo retains its local channel state until it
-subscribes again or reconnects. If a temporary failure prevents initial
-authorization or the writer has no room to confirm a new subscription, the
-gateway closes with Pusher code `4100`. Echo reconnects with backoff and
-requests a fresh grant.
+subscribes again or reconnects. Once the gateway receives a subscribe command,
+a temporary authorization failure, a full presence roster, or a full writer
+queue can trigger Pusher close code `4100`. Echo reconnects with backoff and
+requests a fresh grant. After a hard gateway rejection, reconnect before
+retrying that subscription. When the host returns an error from
+`/broadcasting/auth`, handle the error and retry the subscription in the app.
 Presence follows Pusher's limits of 100 distinct members, 1 KiB of user info
 and 128 characters per user ID. Cache channels, encrypted channels, whispers
 and multi-node channel distribution are outside this compatibility profile.
@@ -32,10 +34,19 @@ and multi-node channel distribution are outside this compatibility profile.
 The gateway checks content-dependent policies in batches of up to 128. It
 admits at most 10,000 subscriptions needing event authorization per publication
 and eight such publications across the server. It returns HTTP 503 before
-enqueueing any frames if either limit is exceeded. Publications using valid
-channel leases continue independently of that limit. Each app renews at most
+enqueueing any frames if either limit is exceeded. Signed HTTP publication
+returns `200 {}` after the gateway accepts the event for in-memory delivery.
+The gateway completes any event checks independently of the HTTP request
+and queues approved frames in publication order within each subscription.
+A failed check skips delivery to that batch. Under queue pressure a socket
+can drop frames awaiting policy without losing the subscription. With valid
+channel leases, publication continues independently of the event-check limit.
+Each app renews at most
 eight subscription batches in parallel, subject to the gateway's shared
 authorization concurrency limit.
+
+Resubscribe after a disconnect and reload the current state from the host API.
+A gateway restart can discard accepted events that it has yet to send.
 
 Use the [capacity runner](examples/capacity) to measure both cached channel
 permissions and batched event policies with a local standalone server.

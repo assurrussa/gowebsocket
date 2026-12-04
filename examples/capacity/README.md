@@ -12,14 +12,14 @@ The driver opens 1,000 WebSocket connections. It subscribes 500 of them to one
 protected private channel and publishes 40 events at 10 Hz. Each event has a
 256-byte JSON payload. The driver verifies order and delivery of all 20,000
 frames and counts authorization requests. When existing channel leases are
-valid, normal publication requires zero event policy calls. Event policy mode
-uses four batches per event with 128 recipients per batch at most.
+valid, normal publication makes zero authorization calls during the load.
+Event policy mode uses four batches per event with 128 recipients per batch at most.
 
 With all sockets still connected, the driver revokes one participant and sends
 a protected event followed by a public marker. The revoked socket must receive
-the marker with no preceding protected event. An unaffected socket must receive
-the protected event. The driver times the policy denial and the receipt of the
-marker from just before the change in the test policy.
+the marker and skip the protected event. An unaffected socket must receive
+both frames. The driver times the policy denial and the receipt of the marker
+from just before the change in the test policy.
 
 The command requires a local file descriptor limit above 2,000. It reports
 delivery latency, sampled peak RSS of the server process in KiB (`-1` when

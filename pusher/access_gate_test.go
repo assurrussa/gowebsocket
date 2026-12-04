@@ -1,4 +1,4 @@
-//nolint:testpackage // This exercises the race between writer dequeue and its final authorization gate.
+//nolint:testpackage // These tests control admission and authorization without network scheduling.
 package pusher
 
 import (
@@ -10,62 +10,35 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestDequeuedFrameCannotCrossInvalidation(t *testing.T) {
-	t.Parallel()
-	const (
-		appID   = "tenant"
-		subject = "anna"
-	)
-	app := &application{
-		settings:        App{Protected: true},
-		principalFloors: make(map[string]uint64), sessionFloors: make(map[string]uint64),
-		wake: make(chan struct{}, 1),
+// Unit tests that inspect queue accounting without a transport perform both
+// preparation and final commit synchronously.
+func (s *Server) takeFrame(c *socket) (frame, bool) {
+	_, prepared, _ := s.commitFrame(c, writeWindow{})
+	f, _, ok := s.commitFrame(c, prepared)
+	if ok && f.sub != nil && f.sub.binding.Principal != "" {
+		s.finishWrite(f.sub)
 	}
-	server := &Server{
-		cfg:  Config{MaxQueuedMessages: 64, MaxQueuedBytes: 1 << 20},
-		byID: map[string]*application{appID: app},
-	}
-	conn := &socket{app: app, wake: make(chan struct{}, 1)}
-	previous := time.Now()
-	delivery := &subscription{
-		socket: conn, binding: Binding{AppID: appID, Principal: subject},
-		generation: 7, version: 1, deadline: previous.Add(time.Minute),
-	}
-	app.principals = map[string]map[*subscription]struct{}{subject: {delivery: {}}}
-	server.enqueue(conn, frame{payload: []byte("sensitive"), sub: delivery, disclose: true})
-	dequeued, _, ok := server.takeFrame(conn)
-	require.True(t, ok)
-	require.True(t, server.canWrite(dequeued))
+	return f, ok
+}
 
-	require.NoError(t, server.Invalidate(Invalidation{AppID: appID, Principal: subject, MinGeneration: 8}))
-	require.False(t, server.canWrite(dequeued))
-
-	// A late decision produced before the invalidation cannot release a
-	// withheld frame. Only the current generation can clear the pause.
-	answer := AccessDecision{Allowed: true, TTL: time.Minute, Generation: 7}
-	server.finishRenewal([]renewal{{sub: delivery, version: 1}}, previous, []AccessDecision{answer}, nil)
-	require.False(t, server.canWrite(dequeued))
-	server.finishRenewal([]renewal{{sub: delivery, version: delivery.version}}, previous, []AccessDecision{answer}, nil)
-	require.False(t, server.canWrite(dequeued))
-	answer.Generation = 8
-	server.finishRenewal([]renewal{{sub: delivery, version: delivery.version}}, previous, []AccessDecision{answer}, nil)
-	require.True(t, server.canWrite(dequeued))
-
-	// Duplicate notifications from two Flint pods do not invalidate the
-	// freshly applied decision for that same generation.
-	require.NoError(t, server.Invalidate(Invalidation{AppID: appID, Principal: subject, MinGeneration: 8}))
-	require.True(t, server.canWrite(dequeued))
+// Inspect the final publication decision in tests that have already dequeued
+// their synthetic frame and do not run a transport writer.
+func (s *Server) canWrite(f frame) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := time.Now()
+	return !f.stale(now) && !f.awaitingPolicy() && f.sub.canDeliver(now)
 }
 
 func TestAddressedInvalidationFencesOnlyMatchingPendingSubscription(t *testing.T) {
 	t.Parallel()
 	const appID, topic, subject = "tenant", "private-orders", "anna"
-	for _, target := range []string{subject, "boris"} {
+	for _, target := range []string{subject, writerObserver} {
 		t.Run(target, func(t *testing.T) {
 			t.Parallel()
 			begin, release := make(chan struct{}), make(chan struct{})
 			appSettings := App{
-				ID: appID, Key: "test-key", Secret: "test-secret", Protected: true,
+				ID: appID, Key: reviewKey, Secret: reviewSecret, Protected: true,
 				Authorize: func(ctx context.Context, _ []AccessRequest) ([]AccessDecision, error) {
 					close(begin)
 					select {

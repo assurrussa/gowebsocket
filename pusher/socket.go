@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +22,7 @@ const (
 	maxCommandBytes = 16 << 10
 	eventSubscribed = "pusher_internal:subscription_succeeded"
 	eventError      = "pusher:subscription_error"
+	closeProtocol   = 4007
 	closeRetryLater = 4100
 	privatePrefix   = "private-"
 	presencePrefix  = "presence-"
@@ -61,6 +63,12 @@ type subscription struct {
 	closed         bool
 	queuedBytes    int
 	queuedMessages int
+
+	// Only the socket's single writer commits a frame. A revocation waiting
+	// on that write creates writeDone lazily under the server mutex.
+	writing         bool
+	writeGeneration uint64
+	writeDone       chan struct{}
 }
 
 type registration struct {
@@ -69,13 +77,10 @@ type registration struct {
 }
 
 type frame struct {
-	payload []byte
-	sub     *subscription
-	// disclose marks payloads that must pass the final authorization gate.
-	disclose     bool
-	business     bool
-	eventVersion uint64
-	eventUntil   time.Time
+	payload  []byte
+	sub      *subscription
+	business bool
+	pending  *pendingPublication
 }
 
 type wireFrame struct {
@@ -135,6 +140,12 @@ func (s *Server) serveSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer func() { _ = wsConn.Close() }()
+	if !supportedProtocol(r.URL.RawQuery) {
+		s.releasePending()
+		_ = wsConn.WriteControl(ws.CloseMessage, ws.FormatCloseMessage(closeProtocol, "unsupported protocol version"),
+			time.Now().Add(writeTimeout))
+		return
+	}
 
 	ctx, cancel := context.WithCancel(r.Context())
 	defer cancel()
@@ -163,6 +174,23 @@ func (s *Server) serveSocket(w http.ResponseWriter, r *http.Request) {
 	stop()
 	<-writerDone
 	s.closeSocket(conn)
+}
+
+func supportedProtocol(rawQuery string) bool {
+	supplied := false
+	for param := range strings.SplitSeq(rawQuery, "&") {
+		key, value, _ := strings.Cut(param, "=")
+		name, err := url.QueryUnescape(key)
+		if err != nil || name != "protocol" {
+			continue
+		}
+		version, err := url.QueryUnescape(value)
+		if err != nil || supplied || version != "7" {
+			return false
+		}
+		supplied = true
+	}
+	return true
 }
 
 func (s *Server) reserve() bool {
@@ -301,32 +329,37 @@ func (c *socket) writeLoop(ctx context.Context) {
 				return
 			}
 		case <-c.wake:
-			if err := c.writeFrame(); err != nil {
+			if err := c.writeFrame(c.ws); err != nil {
 				return
 			}
 		}
 	}
 }
 
-func (c *socket) writeFrame() error {
-	f, until, ok := c.server.takeFrame(c)
-	if !ok {
-		return nil
+type frameWriter interface {
+	SetWriteDeadline(deadline time.Time) error
+	WriteMessage(kind int, payload []byte) error
+}
+
+func (c *socket) writeFrame(w frameWriter) error {
+	var prepared writeWindow
+	var delivery frame
+	for {
+		f, window, committed := c.server.commitFrame(c, prepared)
+		if committed {
+			delivery = f
+			break
+		}
+		if window.deadline.IsZero() {
+			return nil
+		}
+		if err := w.SetWriteDeadline(window.deadline); err != nil {
+			return err
+		}
+		prepared = window
 	}
-	deadline := time.Now().Add(writeTimeout)
-	if !until.IsZero() {
-		deadline = deadlineBefore(deadline, until)
+	if delivery.sub != nil && delivery.sub.binding.Principal != "" {
+		defer c.server.finishWrite(delivery.sub)
 	}
-	if !time.Now().Before(deadline) {
-		return nil
-	}
-	if err := c.ws.SetWriteDeadline(deadline); err != nil {
-		return err
-	}
-	// Take the authorization gate again immediately before entering the socket
-	// write. A frame already writing is bounded by the deadline above.
-	if !c.server.canWrite(f) {
-		return nil
-	}
-	return c.ws.WriteMessage(ws.TextMessage, f.payload)
+	return w.WriteMessage(ws.TextMessage, delivery.payload)
 }

@@ -90,11 +90,25 @@ func verifySubscription(app App, socketID string, sub channelCommand) bool {
 }
 
 type publication struct {
-	Name     string   `json:"name"`
-	Data     string   `json:"data"`
-	Channel  string   `json:"channel"`
-	Channels []string `json:"channels"`
-	SocketID string   `json:"socket_id"` //nolint:tagliatelle // Pusher wire name.
+	Name     string          `json:"name"`
+	Data     *string         `json:"data"`
+	Channel  json.RawMessage `json:"channel"`
+	Channels json.RawMessage `json:"channels"`
+	SocketID string          `json:"socket_id"` //nolint:tagliatelle // Pusher wire name.
+}
+
+func (input publication) channelNames() ([]string, error) {
+	if (input.Channel == nil) == (input.Channels == nil) {
+		return nil, ErrInvalid
+	}
+	if input.Channel == nil {
+		var channels []string
+		err := json.Unmarshal(input.Channels, &channels)
+		return channels, err
+	}
+	var channel string
+	err := json.Unmarshal(input.Channel, &channel)
+	return []string{channel}, err
 }
 
 func (s *Server) servePublication(w http.ResponseWriter, r *http.Request) {
@@ -116,15 +130,17 @@ func (s *Server) servePublication(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input publication
-	if json.Unmarshal(body, &input) != nil || (input.Channel != "" && input.Channels != nil) {
+	if json.Unmarshal(body, &input) != nil || input.Data == nil {
 		http.Error(w, "invalid event", http.StatusBadRequest)
 		return
 	}
-	if input.Channel != "" {
-		input.Channels = []string{input.Channel}
+	channels, err := input.channelNames()
+	if err != nil {
+		http.Error(w, "invalid event", http.StatusBadRequest)
+		return
 	}
-	event := Event{Name: input.Name, Data: input.Data}
-	if err := s.Publish(r.Context(), appID, input.Channels, event, input.SocketID); err != nil {
+	event := Event{Name: input.Name, Data: *input.Data}
+	if err := s.publish(r.Context(), appID, channels, event, input.SocketID, true); err != nil {
 		status := http.StatusServiceUnavailable
 		if errors.Is(err, ErrInvalid) {
 			status = http.StatusBadRequest
@@ -174,6 +190,12 @@ func verifyPublication(app App, query url.Values, path string, body []byte, unix
 // may hold an audience snapshot across the server. An admission failure returns
 // ErrUnavailable before enqueue. Once admitted, individual delivery is best effort.
 func (s *Server) Publish(ctx context.Context, appID string, channels []string, event Event, exceptSocket string) error {
+	return s.publish(ctx, appID, channels, event, exceptSocket, false)
+}
+
+func (s *Server) publish(
+	ctx context.Context, appID string, channels []string, event Event, exceptSocket string, background bool,
+) error {
 	app := s.byID[appID]
 	if app == nil || !s.validPublication(channels, event, exceptSocket) {
 		return ErrInvalid
@@ -181,22 +203,30 @@ func (s *Server) Publish(ctx context.Context, appID string, channels []string, e
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	pending, hasPolicy, err := s.admitPublication(app, channels, event, exceptSocket)
-	if err != nil {
+	pending, err := s.admitPublication(app, channels, event, exceptSocket, background)
+	if err != nil || len(pending) == 0 {
 		return err
 	}
-	if hasPolicy {
-		defer s.releasePolicyPublication()
-	}
-
-	for len(pending) != 0 && ctx.Err() == nil {
-		n := min(len(pending), batchSize)
-		// A failed authorization batch affects its recipients only. The event
-		// may already have been queued for other recipients.
-		_ = s.validateEventBatch(ctx, app, event, pending[:n])
-		pending = pending[n:]
+	if background {
+		go func() {
+			defer s.done.Done()
+			s.deliverPublication(s.publicationContext, app, event, pending)
+		}()
+	} else {
+		s.deliverPublication(ctx, app, event, pending)
 	}
 	return nil
+}
+
+func (s *Server) deliverPublication(ctx context.Context, app *application, event Event, pending []eventCandidate) {
+	defer s.releasePolicyPublication()
+	for len(pending) != 0 && ctx.Err() == nil {
+		n := min(len(pending), batchSize)
+		s.validateEventBatch(ctx, app, event, pending[:n])
+		s.discardUnapproved(pending[:n])
+		pending = pending[n:]
+	}
+	s.discardUnapproved(pending)
 }
 
 func (s *Server) validPublication(channels []string, event Event, exceptSocket string) bool {
@@ -222,19 +252,43 @@ type publicationChannel struct {
 }
 
 type eventCandidate struct {
-	sub     *subscription
-	version uint64
+	sub  *subscription
+	slot *pendingPublication
+}
+
+// A pending publication owns its place in the subscription's queue while the
+// host checks it. The server mutex protects the slot and the queue.
+type pendingPublication struct {
+	version   uint64
+	until     time.Time
+	discarded bool
+}
+
+func (f frame) awaitingPolicy() bool {
+	return f.pending != nil && f.pending.until.IsZero()
+}
+
+func (f frame) policyDeadline() time.Time {
+	if f.pending == nil {
+		return time.Time{}
+	}
+	return f.pending.until
+}
+
+func (f frame) policyStale(now time.Time) bool {
+	return f.pending != nil && (f.pending.version != f.sub.version ||
+		(!f.pending.until.IsZero() && !now.Before(f.pending.until)))
 }
 
 // Discover the size of the policy audience and reserve space for it before
 // enqueueing even the ordinary part of a mixed publication.
 func (s *Server) admitPublication(
-	app *application, names []string, event Event, exceptSocket string,
-) ([]eventCandidate, bool, error) {
+	app *application, names []string, event Event, exceptSocket string, background bool,
+) ([]eventCandidate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return nil, false, ErrUnavailable
+		return nil, ErrUnavailable
 	}
 	channels := make([]publicationChannel, 0, len(names))
 	seen := make(map[string]struct{}, len(names))
@@ -255,16 +309,21 @@ func (s *Server) admitPublication(
 				if sub.checkEvent && !sub.paused && publicationEligible(sub, conn.id, exceptSocket, now) {
 					count++
 					if count > maxPolicyPublicationRecipients || s.policyPublications >= maxConcurrentPolicyPublications {
-						return nil, false, ErrUnavailable
+						return nil, ErrUnavailable
 					}
 				}
 			}
 		}
 	}
-	if count > 0 {
+	pending := s.queuePublication(channels, event, exceptSocket, now, count)
+	if len(pending) > 0 {
 		s.policyPublications++
+		if background {
+			// Shutdown seals admission before waiting on this reservation.
+			s.done.Add(1)
+		}
 	}
-	return s.queuePublication(channels, event, exceptSocket, now, count), count > 0, nil
+	return pending, nil
 }
 
 func (s *Server) releasePolicyPublication() {
@@ -280,22 +339,37 @@ func (s *Server) queuePublication(
 	for _, ch := range channels {
 		var payload []byte
 		for conn, sub := range ch.topic.subscriptions {
-			if !publicationEligible(sub, conn.id, exceptSocket, now) {
-				continue
-			}
-			if sub.checkEvent {
-				if !sub.paused {
-					pending = append(pending, eventCandidate{sub: sub, version: sub.version})
-				}
+			if !publicationEligible(sub, conn.id, exceptSocket, now) || sub.checkEvent && sub.paused {
 				continue
 			}
 			if payload == nil {
 				payload = encode(event.Name, ch.name, event.Data)
 			}
-			s.enqueue(conn, frame{payload: payload, sub: sub, disclose: true, business: true})
+			f := frame{payload: payload, sub: sub, business: true}
+			if sub.checkEvent {
+				f.pending = &pendingPublication{version: sub.version}
+			}
+			if s.enqueue(conn, f) && f.pending != nil {
+				pending = append(pending, eventCandidate{sub: sub, slot: f.pending})
+			}
 		}
 	}
 	return pending
+}
+
+func (s *Server) discardUnapproved(work []eventCandidate) {
+	if len(work) == 0 {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, take := range work {
+		if take.slot.until.IsZero() && !take.slot.discarded {
+			sock := take.sub.socket
+			sock.purgeFrames(func(f frame) bool { return f.pending == take.slot })
+			notify(sock.wake)
+		}
+	}
 }
 
 func publicationEligible(sub *subscription, socketID, exceptSocket string, now time.Time) bool {

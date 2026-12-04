@@ -8,13 +8,16 @@ import (
 	"github.com/assurrussa/gowebsocket/internal/safety"
 )
 
-const maxGenerationFloors = 10000
+const (
+	maxGenerationFloors = 10000
+	maxIdentityBytes    = 512
+)
 
 // Register binds a protected channel to a verified host identity. Only trusted
 // callers may use this API. The binding alone does not enter the channel.
 func (s *Server) Register(binding Binding) error {
 	if !isRestricted(binding.Channel) || !validChannel(binding.Channel) || binding.Principal == "" ||
-		binding.SessionRef == "" || len(binding.Principal) > 512 || len(binding.SessionRef) > 512 ||
+		binding.SessionRef == "" || len(binding.Principal) > maxIdentityBytes || len(binding.SessionRef) > maxIdentityBytes ||
 		len(binding.PresenceUserID) > maxNameBytes ||
 		(stringsPresence(binding.Channel) != (binding.PresenceUserID != "")) {
 		return ErrInvalid
@@ -53,48 +56,72 @@ func (s *Server) Register(binding Binding) error {
 // Invalidate pauses affected protected subscriptions. The writer checks the
 // updated state even for queued frames, and renewal revalidates with the host.
 func (s *Server) Invalidate(message Invalidation) error {
-	if message.Principal != "" && message.SessionRef != "" {
+	if (message.Principal != "" && message.SessionRef != "") ||
+		len(message.Principal) > maxIdentityBytes || len(message.SessionRef) > maxIdentityBytes {
 		return ErrInvalid
 	}
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	app := s.byID[message.AppID]
 	if s.closed || app == nil || !app.settings.Protected {
+		s.mu.Unlock()
 		return ErrUnavailable
 	}
-	if !app.advanceFloor(message) {
-		return nil
+	writes := app.invalidate(message)
+	s.mu.Unlock()
+	for _, done := range writes {
+		<-done
 	}
+	return nil
+}
+
+func (a *application) invalidate(message Invalidation) []<-chan struct{} {
+	changed := a.advanceFloor(message)
 	all := message.Principal == "" && message.SessionRef == ""
-	if len(app.principalFloors)+len(app.sessionFloors) > maxGenerationFloors {
-		for _, floors := range []map[string]uint64{app.principalFloors, app.sessionFloors} {
+	if len(a.principalFloors)+len(a.sessionFloors) > maxGenerationFloors {
+		for _, floors := range []map[string]uint64{a.principalFloors, a.sessionFloors} {
 			for _, floor := range floors {
-				app.floor = max(app.floor, floor)
+				a.floor = max(a.floor, floor)
 			}
 			clear(floors)
 		}
 		all = true
 	}
-	app.fencePending(message, all)
+	if changed {
+		a.fencePending(message, all)
+	}
 	now := time.Now()
+	var writes []<-chan struct{}
+	apply := func(sub *subscription) {
+		if changed && !sub.closed {
+			a.pause(sub, now, message.MinGeneration)
+		}
+		if sub.writing && (message.MinGeneration == 0 || sub.writeGeneration < a.generationFloor(sub.binding)) {
+			if sub.writeDone == nil {
+				sub.writeDone = make(chan struct{})
+			}
+			writes = append(writes, sub.writeDone)
+		}
+	}
 	switch {
 	case all:
-		for _, sockets := range app.principals {
+		for _, sockets := range a.principals {
 			for sub := range sockets {
-				app.pause(sub, now, message.MinGeneration)
+				apply(sub)
 			}
 		}
 	case message.Principal != "":
-		for sub := range app.principals[message.Principal] {
-			app.pause(sub, now, message.MinGeneration)
+		for sub := range a.principals[message.Principal] {
+			apply(sub)
 		}
 	default:
-		for sub := range app.sessionRefs[message.SessionRef] {
-			app.pause(sub, now, message.MinGeneration)
+		for sub := range a.sessionRefs[message.SessionRef] {
+			apply(sub)
 		}
 	}
-	notify(app.wake)
-	return nil
+	if changed {
+		notify(a.wake)
+	}
+	return writes
 }
 
 func (a *application) fencePending(message Invalidation, all bool) {
@@ -346,7 +373,7 @@ func (s *Server) due(app *application, now time.Time) []renewal {
 	due := make([]renewal, 0, batchSize)
 	for _, subs := range app.principals {
 		for sub := range subs {
-			if sub.refreshing || sub.overflow || now.Before(sub.refreshAt) || !now.Before(sub.deadline) {
+			if sub.closed || sub.refreshing || sub.overflow || now.Before(sub.refreshAt) || !now.Before(sub.deadline) {
 				continue
 			}
 			sub.refreshing = true
@@ -407,43 +434,42 @@ func (s *Server) pauseForRetry(sub *subscription, now time.Time) {
 
 type eventRenewal struct {
 	channel renewal
+	slot    *pendingPublication
 	event   AccessDecision
 }
 
-func (s *Server) validateEventBatch(ctx context.Context, app *application, event Event, work []eventCandidate) error {
+func (s *Server) validateEventBatch(ctx context.Context, app *application, event Event, work []eventCandidate) {
 	// The callback receives its own copy; it cannot modify the publication
 	// data that will be sent to clients.
 	authorityEvent := event
 	pending, req := s.eventRequests(work, &authorityEvent)
 	if len(req) == 0 {
-		return nil
+		return
 	}
 	start, decisions, err := s.authorize(ctx, app, req)
 	if err != nil {
-		return err
+		return
 	}
-	checks := s.applyEventDecisions(app, event, start, pending, decisions)
-	if len(checks) == 0 {
-		return nil
+	checks := s.applyEventDecisions(app, start, pending, decisions)
+	if len(checks) != 0 {
+		s.renewForEvent(ctx, app, start, checks)
 	}
-	return s.renewForEvent(ctx, app, event, start, checks)
 }
 
 func (s *Server) applyEventDecisions(
-	app *application, event Event, start time.Time, pending []eventCandidate, decisions []AccessDecision,
+	app *application, start time.Time, pending []eventCandidate, decisions []AccessDecision,
 ) []eventRenewal {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil
 	}
-	frames := make(map[string][]byte)
 	var checks []eventRenewal
 	for i, take := range pending {
 		sub := take.sub
 		decision := decisions[i]
 		now := time.Now()
-		if sub.version != take.version || !sub.canDeliver(now) || decision.Unavailable {
+		if take.slot.discarded || sub.version != take.slot.version || !sub.canDeliver(now) || decision.Unavailable {
 			continue
 		}
 		if decision.Generation > sub.generation {
@@ -455,20 +481,20 @@ func (s *Server) applyEventDecisions(
 				continue
 			}
 			sub.refreshing = true
+			take.slot.version = sub.version
 			checks = append(checks, eventRenewal{
 				channel: renewal{sub: sub, version: sub.version, request: sub.request(nil)},
+				slot:    take.slot,
 				event:   decision,
 			})
 			continue
 		}
-		s.queueApprovedEvent(sub, event, start, decision, frames)
+		approveEvent(sub, take.slot, start, decision)
 	}
 	return checks
 }
 
-func (s *Server) renewForEvent(
-	ctx context.Context, app *application, event Event, eventStart time.Time, checks []eventRenewal,
-) error {
+func (s *Server) renewForEvent(ctx context.Context, app *application, eventStart time.Time, checks []eventRenewal) {
 	requests := make([]AccessRequest, len(checks))
 	for i, check := range checks {
 		requests[i] = check.channel.request
@@ -477,37 +503,28 @@ func (s *Server) renewForEvent(
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return ErrUnavailable
+		return
 	}
-	frames := make(map[string][]byte)
 	for i, check := range checks {
 		var decision AccessDecision
 		if err == nil {
 			decision = decisions[i]
 		}
 		if s.applyRenewal(check.channel, start, decision, err) {
-			s.queueApprovedEvent(check.channel.sub, event, eventStart, check.event, frames)
+			approveEvent(check.channel.sub, check.slot, eventStart, check.event)
 		}
 	}
-	return err
 }
 
-func (s *Server) queueApprovedEvent(
-	sub *subscription, event Event, start time.Time, decision AccessDecision, frames map[string][]byte,
-) {
-	if decision.Generation != sub.generation || !sub.canDeliver(time.Now()) ||
+// approveEvent makes the existing queue slot writable. It is called under s.mu.
+func approveEvent(sub *subscription, slot *pendingPublication, start time.Time, decision AccessDecision) {
+	if slot.discarded || decision.Generation != sub.generation || !sub.canDeliver(time.Now()) ||
 		!validGrant(decision, sub.minGeneration, start) {
 		return
 	}
-	payload := frames[sub.name]
-	if payload == nil {
-		payload = encode(event.Name, sub.name, event.Data)
-		frames[sub.name] = payload
-	}
-	s.enqueue(sub.socket, frame{
-		payload: payload, sub: sub, disclose: true, business: true,
-		eventVersion: sub.version, eventUntil: start.Add(decision.TTL),
-	})
+	slot.version = sub.version
+	slot.until = start.Add(decision.TTL)
+	notify(sub.socket.wake)
 }
 
 func (s *Server) eventRequests(work []eventCandidate, event *Event) ([]eventCandidate, []AccessRequest) {
@@ -521,7 +538,7 @@ func (s *Server) eventRequests(work []eventCandidate, event *Event) ([]eventCand
 	now := time.Now()
 	for _, take := range work {
 		sub := take.sub
-		if sub.version == take.version && sub.canDeliver(now) {
+		if !take.slot.discarded && sub.version == take.slot.version && sub.canDeliver(now) {
 			pending = append(pending, take)
 			requests = append(requests, sub.request(event))
 		}

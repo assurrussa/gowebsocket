@@ -17,6 +17,9 @@ import (
 	"github.com/assurrussa/gowebsocket/pusher"
 )
 
+// Invalidation can wait for an already committed WebSocket write.
+const invalidationTimeout = 5 * time.Second
+
 // Client sends control or authorization requests for one application.
 type Client struct {
 	origin, appID, token string
@@ -40,7 +43,7 @@ func NewClient(origin, appID, token string) (*Client, error) {
 	return &Client{
 		origin: strings.TrimRight(u.String(), "/"), appID: appID, token: token,
 		http: &http.Client{
-			Timeout: requestTimeout, Transport: transport,
+			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -112,6 +115,12 @@ func (c *Client) post(ctx context.Context, operation string, input any, status i
 }
 
 func (c *Client) request(ctx context.Context, method, operation string, body io.Reader, status int, result any) error {
+	timeout := requestTimeout
+	if operation == invalidations {
+		timeout = invalidationTimeout
+	}
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	url := c.origin + Prefix + "/apps/" + c.appID + "/" + operation
 	req, err := http.NewRequestWithContext(ctx, method, url, body)
 	if err != nil {

@@ -13,6 +13,8 @@ import (
 
 const (
 	reviewApp     = "tenant"
+	reviewKey     = "test-key"
+	reviewSecret  = "test-secret"
 	reviewPrivate = "private-changes"
 	reviewPublic  = "changes"
 	reviewEvent   = "change"
@@ -35,7 +37,7 @@ func newPolicyTestServer(
 		authorization: make(chan struct{}, 32),
 	}
 	require.NoError(t, s.addApp(App{
-		ID: reviewApp, Key: "test-key", Secret: "test-secret", Protected: true, Authorize: authorizer,
+		ID: reviewApp, Key: reviewKey, Secret: reviewSecret, Protected: true, Authorize: authorizer,
 	}))
 	return s, s.byID[reviewApp]
 }
@@ -197,7 +199,7 @@ func TestNewerEventDecisionContinuesForUnaffectedSubscriber(t *testing.T) {
 	require.True(t, affected.closed)
 	require.Empty(t, affected.socket.queue)
 	require.EqualValues(t, 2, unaffected.generation)
-	delivery, _, ok := s.takeFrame(unaffected.socket)
+	delivery, ok := s.takeFrame(unaffected.socket)
 	require.True(t, ok)
 	require.True(t, s.canWrite(delivery))
 	require.Contains(t, string(delivery.payload), reviewEvent)

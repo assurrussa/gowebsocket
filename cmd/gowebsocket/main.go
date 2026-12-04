@@ -133,6 +133,9 @@ func loadConfig(path string) (config, error) {
 }
 
 func (cfg config) build() (pusher.Config, map[string]string, error) {
+	if err := validateCredentials(cfg.Apps); err != nil {
+		return pusher.Config{}, nil, err
+	}
 	server := pusher.Config{
 		AllowedOrigins: cfg.AllowedOrigins, AllowMissingOrigin: cfg.AllowMissingOrigin,
 		MaxConnections: cfg.MaxConnections, MaxChannelsPerConnection: cfg.MaxChannels,
@@ -154,6 +157,31 @@ func (cfg config) build() (pusher.Config, map[string]string, error) {
 	return server, tokens, nil
 }
 
+func validateCredentials(apps []appConfig) error {
+	keys := make(map[string]struct{}, len(apps))
+	for _, app := range apps {
+		if app.Key != "" {
+			keys[app.Key] = struct{}{}
+		}
+	}
+	secrets := make(map[string]struct{}, len(apps))
+	for _, app := range apps {
+		for _, secret := range []string{app.Secret, app.ControlToken, app.AuthorizerToken} {
+			if secret == "" {
+				continue
+			}
+			if _, exists := keys[secret]; exists {
+				return errors.New("gowebsocket: signing secrets and service tokens must differ from all public app keys")
+			}
+			if _, exists := secrets[secret]; exists {
+				return errors.New("gowebsocket: signing secrets and service tokens must be unique across all apps and roles")
+			}
+			secrets[secret] = struct{}{}
+		}
+	}
+	return nil
+}
+
 func (settings appConfig) build() (pusher.App, error) {
 	app := pusher.App{ID: settings.ID, Key: settings.Key, Secret: settings.Secret}
 	if settings.ControlToken == "" && settings.AuthorizerOrigin == "" && settings.AuthorizerToken == "" {
@@ -161,10 +189,6 @@ func (settings appConfig) build() (pusher.App, error) {
 	}
 	if settings.ControlToken == "" || settings.AuthorizerOrigin == "" || settings.AuthorizerToken == "" {
 		return pusher.App{}, errors.New("gowebsocket: each protected app requires controlToken, authorizerOrigin and authorizerToken")
-	}
-	if (settings.Secret == settings.ControlToken || settings.Key == settings.ControlToken) ||
-		(settings.Secret == settings.AuthorizerToken || settings.Key == settings.AuthorizerToken) {
-		return pusher.App{}, errors.New("gowebsocket: service credentials must differ from Pusher credentials")
 	}
 	client, err := control.NewClient(settings.AuthorizerOrigin, settings.ID, settings.AuthorizerToken)
 	if err != nil {

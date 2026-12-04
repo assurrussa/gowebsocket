@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -125,6 +126,7 @@ func run(ctx context.Context, binary string, events int, eventPolicy bool) error
 		return err
 	}
 
+	beforeLoad := counters.leases.Load()
 	result, err := exercise(ctx, process, sockets[:recipients], events)
 	if err != nil {
 		return err
@@ -134,9 +136,9 @@ func run(ctx context.Context, binary string, events int, eventPolicy bool) error
 		batches = int64(events * ((recipients + control.MaxBatch - 1) / control.MaxBatch))
 	}
 	leases, eventBatches := counters.leases.Load(), counters.eventBatches.Load()
-	if leases < recipients || eventBatches != batches {
-		return fmt.Errorf("authorization requests: %d lease calls and %d event batches (want %d event batches)",
-			leases, eventBatches, batches)
+	if beforeLoad < recipients || leases != beforeLoad || eventBatches != batches {
+		return fmt.Errorf("authorization requests: %d initial lease calls, %d during load and %d event batches (want %d event batches)",
+			beforeLoad, leases-beforeLoad, eventBatches, batches)
 	}
 	queue, err := registry.QueueStats(ctx)
 	if err != nil {
@@ -355,18 +357,51 @@ func checkRevocation(
 	if sample.Seq != seq+1 {
 		return revocationTiming{}, errors.New("revoked socket received protected publication before its public marker")
 	}
-	if err := readWire(sockets[1], eventName, &sample); err != nil {
+	// The marker runs on a separate subscription and may overtake the
+	// protected publication while it is waiting for policy checks.
+	if err := confirmBoth(sockets[1], seq); err != nil {
 		return revocationTiming{}, err
-	}
-	if sample.Seq != seq {
-		return revocationTiming{}, errors.New("unaffected socket missed protected publication")
 	}
 	select {
 	case deniedAt := <-counters.denied:
+		if err := confirmQuiet(sockets[0]); err != nil {
+			return revocationTiming{}, err
+		}
 		return revocationTiming{denial: deniedAt.Sub(start), probe: probeAt.Sub(start)}, nil
 	case <-ctx.Done():
 		return revocationTiming{}, ctx.Err()
 	}
+}
+
+func confirmBoth(conn *ws.Conn, protectedSeq int) error {
+	var first, second struct {
+		Seq int `json:"seq"`
+	}
+	if err := readWire(conn, eventName, &first); err != nil {
+		return err
+	}
+	if err := readWire(conn, eventName, &second); err != nil {
+		return err
+	}
+	if min(first.Seq, second.Seq) != protectedSeq || max(first.Seq, second.Seq) != protectedSeq+1 {
+		return errors.New("unaffected socket missed protected publication or public marker")
+	}
+	return nil
+}
+
+func confirmQuiet(conn *ws.Conn) error {
+	if err := conn.SetReadDeadline(time.Now().Add(250 * time.Millisecond)); err != nil {
+		return err
+	}
+	_, _, err := conn.ReadMessage()
+	var timeout net.Error
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return errors.New("revoked socket received a frame after its public marker")
 }
 
 func closeSockets(sockets []*ws.Conn) {

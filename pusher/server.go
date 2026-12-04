@@ -126,6 +126,8 @@ type Server struct {
 	done               sync.WaitGroup
 	authorization      chan struct{}
 	policyPublications int
+	publicationContext context.Context //nolint:containedctx // Owned by the server and canceled by Shutdown.
+	cancelPublications context.CancelFunc
 }
 
 type application struct {
@@ -176,6 +178,7 @@ func New(cfg Config) (*Server, error) {
 			return nil, err
 		}
 	}
+	s.publicationContext, s.cancelPublications = context.WithCancel(context.Background())
 	for _, app := range s.byID {
 		s.done.Add(1)
 		go s.maintain(app)
@@ -220,11 +223,19 @@ func validateConfig(cfg *Config) error {
 }
 
 func (s *Server) addApp(settings App) error {
-	if !validAppValue(settings.ID) || !validAppValue(settings.Key) || settings.Secret == "" {
+	if !validAppValue(settings.ID) || !validAppValue(settings.Key) || settings.Secret == "" || settings.Secret == settings.Key {
 		return fmt.Errorf("%w: app credentials", ErrInvalid)
 	}
 	if s.byID[settings.ID] != nil || s.byKey[settings.Key] != nil {
 		return fmt.Errorf("%w: duplicate app ID or key", ErrInvalid)
+	}
+	for _, app := range s.byID {
+		if settings.Secret == app.settings.Secret {
+			return fmt.Errorf("%w: duplicate app signing secret", ErrInvalid)
+		}
+		if settings.Secret == app.settings.Key || settings.Key == app.settings.Secret {
+			return fmt.Errorf("%w: signing secrets must differ from public app keys", ErrInvalid)
+		}
 	}
 	if settings.Protected && settings.Authorize == nil {
 		return fmt.Errorf("%w: protected app requires an authorizer", ErrInvalid)
@@ -259,6 +270,7 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if !s.closed {
 		s.closed = true
 		close(s.stop)
+		s.cancelPublications()
 		for _, app := range s.byID {
 			for _, conn := range app.sockets {
 				conn.stop()

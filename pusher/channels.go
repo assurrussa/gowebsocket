@@ -78,6 +78,9 @@ func (s *Server) subscribe(ctx context.Context, c *socket, params channelCommand
 		return ErrUnavailable
 	}
 	if existing := c.subs[sub.name]; existing != nil {
+		if existing.userID != "" {
+			s.prunePresence(existing.topic, time.Now())
+		}
 		err := s.duplicate(existing, sub.userID)
 		s.mu.Unlock()
 		return err
@@ -138,6 +141,9 @@ func (s *Server) duplicate(sub *subscription, userID string) error {
 
 func (s *Server) join(sub *subscription) error {
 	app := sub.socket.app
+	if topic := app.channels[sub.name]; sub.userID != "" && topic != nil {
+		s.prunePresence(topic, time.Now())
+	}
 	topic := app.channels[sub.name]
 	if topic == nil {
 		topic = &channel{
@@ -147,7 +153,7 @@ func (s *Server) join(sub *subscription) error {
 	sub.topic = topic
 	newMember := sub.userID != "" && topic.members[sub.userID] == nil
 	if newMember && len(topic.members) >= maxPresenceMembers {
-		return ErrInvalid
+		return errRetrySubscription
 	}
 	if err := s.ack(sub, true); err != nil {
 		return err
@@ -169,21 +175,35 @@ func (s *Server) join(sub *subscription) error {
 	return nil
 }
 
+// Reconcile membership before both a roster snapshot and the first/last-tab
+// decision. Expiry between maintenance ticks otherwise leaves those two views
+// of the same user inconsistent.
+func (s *Server) prunePresence(topic *channel, now time.Time) {
+	// Delivering a departure may overflow a peer already visited by the
+	// sweep. Recheck after removals before exposing the roster.
+	for {
+		before := len(topic.subscriptions)
+		for _, member := range topic.subscriptions {
+			if member.overflow || (!member.deadline.IsZero() && !now.Before(member.deadline)) {
+				s.remove(member)
+			}
+		}
+		if len(topic.subscriptions) == before {
+			return
+		}
+	}
+}
+
 func (s *Server) ack(sub *subscription, required bool) error {
 	data := map[string]any{}
 	if sub.userID != "" {
-		now := time.Now()
 		info := sub.info
 		if member := sub.topic.members[sub.userID]; member != nil {
 			info = member.info
 		}
 		hash := map[string]any{sub.userID: info}
-		// Expire roster entries at read time while the sweeper delivers
-		// departure notifications to existing observers.
-		for _, member := range sub.topic.subscriptions {
-			if member.canDeliver(now) || member.paused && now.Before(member.deadline) {
-				hash[member.userID] = sub.topic.members[member.userID].info
-			}
+		for id, member := range sub.topic.members {
+			hash[id] = member.info
 		}
 		ids := make([]string, 0, len(hash))
 		for id := range hash {
@@ -201,7 +221,7 @@ func (s *Server) ack(sub *subscription, required bool) error {
 	if len(payload) == 0 || len(payload) > s.cfg.MaxQueuedBytes {
 		return ErrInvalid
 	}
-	s.enqueue(sub.socket, frame{payload: payload, sub: sub, disclose: true})
+	s.enqueue(sub.socket, frame{payload: payload, sub: sub})
 	if sub.overflow {
 		return errRetrySubscription
 	}
@@ -217,7 +237,9 @@ func (s *Server) remove(sub *subscription) {
 	delete(c.subs, sub.name)
 	delete(c.bindings, sub.name)
 	delete(topic.subscriptions, c)
-	c.app.index(sub, false)
+	if !sub.writing {
+		c.app.index(sub, false)
+	}
 	c.dropSubscriptionFrames(sub)
 	notify(c.wake)
 	if len(topic.subscriptions) == 0 {
@@ -238,33 +260,25 @@ func (s *Server) presenceUpdate(sub *subscription, event string, data map[string
 	payload := encodeJSON(event, sub.name, data)
 	for conn, recipient := range sub.topic.subscriptions {
 		if conn != sub.socket {
-			s.enqueue(conn, frame{payload: payload, sub: recipient, disclose: true})
+			s.enqueue(conn, frame{payload: payload, sub: recipient})
 		}
 	}
 }
 
-func (s *Server) enqueue(c *socket, f frame) {
+func (s *Server) enqueue(c *socket, f frame) bool {
 	if c.closed || len(f.payload) == 0 || (f.sub != nil && (f.sub.closed || f.sub.overflow)) {
-		return
+		return false
 	}
 	size := len(f.payload)
-	if s.subscriptionQueueFull(f.sub, size) || s.socketQueueFull(c, size) {
+	if s.socketQueueFull(c, size) {
 		now := time.Now()
 		c.purgeFrames(func(queued frame) bool { return queued.sub != nil && queued.stale(now) })
-	}
-	if s.subscriptionQueueFull(f.sub, size) {
-		c.overflowSubscription(f.sub)
-		return
-	}
-	// A paused subscription can keep its frames until it runs out of space.
-	// Those frames must not force an otherwise healthy channel to overflow.
-	if f.sub == nil || !f.sub.paused {
-		for s.socketQueueFull(c, size) {
-			paused := c.queuedPausedSubscription()
-			if paused == nil {
-				break
-			}
-			c.overflowSubscription(paused)
+		if f.awaitingPolicy() && s.socketQueueFull(c, size) {
+			// A frame without an event decision cannot evict a subscription.
+			return false
+		}
+		if size <= s.cfg.MaxQueuedBytes && (f.sub == nil || !f.sub.paused) {
+			s.makeRoom(c, f.sub, size)
 		}
 	}
 	if s.socketQueueFull(c, size) {
@@ -273,7 +287,7 @@ func (s *Server) enqueue(c *socket, f frame) {
 		} else {
 			c.stop()
 		}
-		return
+		return false
 	}
 	if f.sub != nil {
 		f.sub.queuedMessages++
@@ -283,6 +297,7 @@ func (s *Server) enqueue(c *socket, f frame) {
 	c.bytes += size
 	c.app.queue.added(size)
 	notify(c.wake)
+	return true
 }
 
 func (s *Server) subscriptionQueueFull(sub *subscription, size int) bool {
@@ -292,6 +307,36 @@ func (s *Server) subscriptionQueueFull(sub *subscription, size int) bool {
 
 func (s *Server) socketQueueFull(c *socket, size int) bool {
 	return len(c.queue) >= s.cfg.MaxQueuedMessages || size > s.cfg.MaxQueuedBytes-c.bytes
+}
+
+func (s *Server) makeRoom(c *socket, recipient *subscription, size int) {
+	for s.socketQueueFull(c, size) {
+		var same *subscription
+		if s.subscriptionQueueFull(recipient, size) {
+			same = recipient
+		}
+		if c.discardPendingFrame(same) {
+			continue
+		}
+		if same != nil {
+			return
+		}
+		paused := c.queuedPausedSubscription()
+		if paused == nil {
+			return
+		}
+		c.overflowSubscription(paused)
+	}
+}
+
+func (c *socket) discardPendingFrame(only *subscription) bool {
+	for i, f := range c.queue {
+		if f.awaitingPolicy() && (only == nil || f.sub == only) {
+			c.dequeue(i)
+			return true
+		}
+	}
+	return false
 }
 
 func (c *socket) queuedPausedSubscription() *subscription {
@@ -326,25 +371,61 @@ func (c *socket) purgeFrames(drop func(frame) bool) {
 	c.queue = kept
 }
 
-func (s *Server) takeFrame(c *socket) (frame, time.Time, bool) {
+// A window describes the grant expiry used to configure the transport. It
+// doesn't reserve queue space or grant permission to send.
+type writeWindow struct {
+	expiry   time.Time
+	deadline time.Time
+}
+
+func (s *Server) commitFrame(c *socket, prepared writeWindow) (frame, writeWindow, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now := time.Now()
+	i := c.nextFrame(now)
+	if i < 0 {
+		return frame{}, writeWindow{}, false
+	}
+	f := c.queue[i]
+	var expiry time.Time
+	if f.sub != nil {
+		expiry = deadlineBefore(f.sub.deadline, f.policyDeadline())
+	}
+	// Re-select under the lock after SetWriteDeadline. A pause keeps its
+	// frames queued; another eligible channel can use the configured deadline
+	// if its grant has the same expiry.
+	if !prepared.expiry.Equal(expiry) || !now.Before(prepared.deadline) {
+		return frame{}, writeWindow{expiry: expiry, deadline: deadlineBefore(now.Add(writeTimeout), expiry)}, false
+	}
+	if f.sub != nil && f.sub.binding.Principal != "" {
+		f.sub.writing = true
+		f.sub.writeGeneration = f.sub.generation
+	}
+	return c.dequeue(i), prepared, true
+}
+
+func (c *socket) nextFrame(now time.Time) int {
+	var blocked map[*subscription]bool
 	for i := 0; i < len(c.queue); {
 		f := c.queue[i]
 		switch {
 		case f.sub == nil:
-			return c.dequeue(i), time.Time{}, true
+			return i
 		case f.stale(now):
 			c.dequeue(i)
-		case f.sub.paused:
+		case f.awaitingPolicy():
+			if blocked == nil {
+				blocked = make(map[*subscription]bool)
+			}
+			blocked[f.sub] = true
+			i++
+		case f.sub.paused || blocked[f.sub]:
 			i++
 		default:
-			deadline := deadlineBefore(f.sub.deadline, f.eventUntil)
-			return c.dequeue(i), deadline, true
+			return i
 		}
 	}
-	return frame{}, time.Time{}, false
+	return -1
 }
 
 func (c *socket) dequeue(i int) frame {
@@ -360,6 +441,9 @@ func (c *socket) dequeue(i int) frame {
 }
 
 func (c *socket) releaseFrame(f frame) {
+	if f.awaitingPolicy() {
+		f.pending.discarded = true
+	}
 	size := len(f.payload)
 	c.bytes -= size
 	c.app.queue.removed(1, size)
@@ -370,19 +454,21 @@ func (c *socket) releaseFrame(f frame) {
 }
 
 func (f frame) stale(now time.Time) bool {
-	return f.sub.closed || f.sub.overflow || (f.business && f.sub.checkEvent && f.eventUntil.IsZero()) ||
-		(!f.sub.deadline.IsZero() && !now.Before(f.sub.deadline)) ||
-		(!f.eventUntil.IsZero() && (!now.Before(f.eventUntil) || f.sub.version != f.eventVersion))
+	return f.sub.closed || f.sub.overflow || (f.business && f.sub.checkEvent && f.pending == nil) ||
+		(!f.sub.deadline.IsZero() && !now.Before(f.sub.deadline)) || f.policyStale(now)
 }
 
-func (s *Server) canWrite(f frame) bool {
-	if f.sub == nil || !f.disclose {
-		return true
-	}
+func (s *Server) finishWrite(sub *subscription) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now()
-	return !f.stale(now) && f.sub.canDeliver(now)
+	sub.writing = false
+	if sub.writeDone != nil {
+		close(sub.writeDone)
+		sub.writeDone = nil
+	}
+	if sub.closed {
+		sub.socket.app.index(sub, false)
+	}
 }
 
 func (sub *subscription) canDeliver(now time.Time) bool {
