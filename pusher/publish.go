@@ -30,7 +30,7 @@ func validAppValue(value string) bool {
 }
 
 func validChannel(value string) bool {
-	if strings.HasPrefix(value, "private-encrypted-") || strings.HasPrefix(value, "cache-") ||
+	if strings.HasPrefix(value, "cache-") ||
 		strings.HasPrefix(value, "private-cache-") || strings.HasPrefix(value, "presence-cache-") {
 		return false
 	}
@@ -216,14 +216,14 @@ func (s *Server) publish(
 	}
 	if background {
 		//nolint:contextcheck // HTTP admission transfers publication ownership to the server.
-		go s.deliverPublication(s.publicationContext, app, event, pending)
+		go s.deliverPublication(s.publicationContext, app, encoded.event, pending)
 		return nil
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(s.publicationContext, cancel) //nolint:contextcheck // Also cancel on server shutdown.
 	defer stop()
-	s.deliverPublication(ctx, app, event, pending)
+	s.deliverPublication(ctx, app, encoded.event, pending)
 	return nil
 }
 
@@ -258,6 +258,16 @@ func (s *Server) preparePublication(channels []string, event Event, exceptSocket
 	for _, name := range channels {
 		if !validChannel(name) {
 			return encodedPublication{}, ErrInvalid
+		}
+		if encryptedChannel(name) {
+			if len(channels) != 1 {
+				return encodedPublication{}, ErrInvalid
+			}
+			data, err := normalizeCiphertext(event.Data)
+			if err != nil {
+				return encodedPublication{}, err
+			}
+			event.Data = data
 		}
 		if len(name) > len(longest) {
 			longest = name

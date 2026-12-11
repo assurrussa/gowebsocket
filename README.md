@@ -33,7 +33,7 @@ delivery and presence. It continues checking access and sends `4100` after
 a fresh grant so Echo can resubscribe and refresh its state. A definitive denial
 removes the affected subscription and leaves the other channels connected.
 Presence follows Pusher's limits of 100 distinct members, 1 KiB of user info
-and 128 characters per user ID. Cache channels, encrypted channels and multi-node
+and 128 characters per user ID. Cache channels and multi-node
 channel distribution are outside this compatibility profile.
 
 Active private and presence channel members can send short-lived Echo
@@ -44,6 +44,15 @@ may send up to 10 events per one-second window. Unsubscribed clients cannot
 publish, and public channels do not accept client events. Payloads are
 client-supplied, not authenticated application state; use signed server
 publication for durable state changes. Client events are best effort.
+
+Private encrypted subscriptions use the Pusher `private-encrypted-` prefix.
+The host's authorization endpoint returns the per-channel key to an authorized
+client; configure the encrypted Pusher client build and use
+`Echo.encryptedPrivate(...)`. The host encrypts before publishing. The gateway
+validates and relays an opaque Secretbox envelope for one encrypted channel
+per publication, never receives a decryption key, and does not accept whispers
+on encrypted channels. Only the event payload is encrypted. Use normal WSS
+for browser connections and HTTPS for publication and authorization.
 
 The gateway checks content-dependent policies in batches of up to 128. It
 admits at most 10,000 subscriptions needing event authorization per publication
