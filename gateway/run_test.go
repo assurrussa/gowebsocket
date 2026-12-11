@@ -1,4 +1,5 @@
-package main
+//nolint:testpackage // Tests exercise the private strict JSON parser and listener configuration.
+package gateway
 
 import (
 	"strings"

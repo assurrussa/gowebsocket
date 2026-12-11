@@ -11,6 +11,9 @@ import (
 )
 
 const (
+	presenceUserIDKey   = "user_id"
+	presenceUserInfoKey = "user_info"
+
 	maxPresenceMembers  = 100
 	maxPresenceInfo     = 1024
 	maxPresenceIDLength = 128
@@ -98,7 +101,7 @@ func (s *Server) subscribe(ctx context.Context, c *socket, params channelCommand
 		return ErrUnavailable
 	}
 	if !c.app.settings.Protected || !isRestricted(sub.name) {
-		err := s.join(sub)
+		err := s.joinPresencePeer(ctx, sub, registration{})
 		s.mu.Unlock()
 		return err
 	}
@@ -115,10 +118,14 @@ func (s *Server) subscribe(ctx context.Context, c *socket, params channelCommand
 	c.app.pendingGrants[sub] = struct{}{}
 	s.mu.Unlock()
 
+	return s.authorizeSubscription(ctx, c, sub, reg)
+}
+
+func (s *Server) authorizeSubscription(ctx context.Context, c *socket, sub *subscription, reg registration) error {
 	start, decisions, err := s.authorize(ctx, c.app, []AccessRequest{sub.request(nil)})
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(c.app.pendingGrants, sub)
+	defer delete(c.app.pendingGrants, sub)
 	// A matching invalidation or replacement registration fences this
 	// response. Notifications for other principals leave it valid.
 	if err != nil || s.closed || c.closed || c.retry || sub.version != 0 ||
@@ -135,9 +142,16 @@ func (s *Server) subscribe(ctx context.Context, c *socket, params channelCommand
 	if !s.validChannelGrant(decision, sub.minGeneration, start) {
 		return errRetrySubscription
 	}
-	delete(c.bindings, sub.name)
 	s.setGrant(sub, start, decision)
-	return s.join(sub)
+	if sub.userID == "" || s.presencePeer == nil {
+		delete(c.bindings, sub.name)
+		return s.join(sub)
+	}
+	err = s.joinPresencePeer(ctx, sub, reg)
+	if err == nil {
+		delete(c.bindings, sub.name)
+	}
+	return err
 }
 
 func (s *Server) duplicate(sub *subscription, userID string) error {
@@ -148,6 +162,10 @@ func (s *Server) duplicate(sub *subscription, userID string) error {
 }
 
 func (s *Server) join(sub *subscription) error {
+	return s.joinWithPresenceView(sub, nil)
+}
+
+func (s *Server) joinWithPresenceView(sub *subscription, roster *peerPresenceView) error {
 	app := sub.socket.app
 	if topic := app.channels[sub.name]; sub.userID != "" && topic != nil {
 		s.prunePresence(topic, time.Now())
@@ -157,6 +175,9 @@ func (s *Server) join(sub *subscription) error {
 		topic = &channel{
 			subscriptions: make(map[*socket]*subscription), members: make(map[string]*presenceMember),
 		}
+	}
+	if roster != nil {
+		s.applyPeerPresence(topic, sub.name, *roster)
 	}
 	sub.topic = topic
 	newMember := sub.userID != "" && topic.members[sub.userID] == nil
@@ -176,8 +197,8 @@ func (s *Server) join(sub *subscription) error {
 	if sub.userID != "" {
 		topic.members[sub.userID].count++
 	}
-	if newMember {
-		data := map[string]any{"user_id": sub.userID, "user_info": sub.info}
+	if newMember && topic.peerRoster == nil {
+		data := map[string]any{presenceUserIDKey: sub.userID, presenceUserInfoKey: sub.info}
 		s.presenceUpdate(sub, "pusher_internal:member_added", data)
 	}
 	return nil
@@ -211,8 +232,14 @@ func (s *Server) ack(sub *subscription, required bool) error {
 			info = member.info
 		}
 		hash := map[string]any{sub.userID: info}
-		for id, member := range sub.topic.members {
-			hash[id] = member.info
+		if roster := sub.topic.peerRoster; roster != nil {
+			for id, member := range roster.members {
+				hash[id] = member
+			}
+		} else {
+			for id, member := range sub.topic.members {
+				hash[id] = member.info
+			}
 		}
 		ids := make([]string, 0, len(hash))
 		for id := range hash {
@@ -269,6 +296,9 @@ func (s *Server) detach(sub *subscription) {
 	if topic == nil {
 		return
 	}
+	if topic.peerRoster != nil && s.presencePeer != nil {
+		s.presencePeer.leave(sub.peerPresence())
+	}
 	delete(topic.subscriptions, c)
 	c.dropSubscriptionFrames(sub)
 	notify(c.wake)
@@ -279,7 +309,9 @@ func (s *Server) detach(sub *subscription) {
 		member.count--
 		if member.count == 0 {
 			delete(topic.members, sub.userID)
-			s.presenceUpdate(sub, "pusher_internal:member_removed", map[string]any{"user_id": sub.userID})
+			if topic.peerRoster == nil {
+				s.presenceUpdate(sub, "pusher_internal:member_removed", map[string]any{presenceUserIDKey: sub.userID})
+			}
 		}
 	}
 	sub.topic = nil
@@ -421,6 +453,11 @@ func (s *Server) commitFrame(c *socket, prepared writeWindow) (frame, writeWindo
 		return frame{}, writeWindow{retry: true}, false
 	}
 	now := time.Now()
+	lease, ready := s.protectedWriterDeadline(c, now)
+	if !ready {
+		c.requestRetry()
+		return frame{}, writeWindow{retry: true}, false
+	}
 	i := c.nextFrame(now)
 	if i < 0 {
 		return frame{}, writeWindow{}, false
@@ -430,6 +467,7 @@ func (s *Server) commitFrame(c *socket, prepared writeWindow) (frame, writeWindo
 	if f.sub != nil {
 		expiry = deadlineBefore(f.sub.deadline, f.policyDeadline())
 	}
+	expiry = deadlineBefore(expiry, lease)
 	// Re-select under the lock after SetWriteDeadline. A pause keeps its
 	// frames queued; another eligible channel can use the configured deadline
 	// if its grant has the same expiry.
@@ -441,6 +479,14 @@ func (s *Server) commitFrame(c *socket, prepared writeWindow) (frame, writeWindo
 		f.sub.writeGeneration = f.sub.generation
 	}
 	return c.dequeue(i), prepared, true
+}
+
+func (s *Server) protectedWriterDeadline(c *socket, now time.Time) (time.Time, bool) {
+	if !c.app.settings.Protected || s.writerLease == nil {
+		return time.Time{}, true
+	}
+	until, ready := s.writerLease()
+	return until, ready && now.Before(until)
 }
 
 func (c *socket) nextFrame(now time.Time) int {

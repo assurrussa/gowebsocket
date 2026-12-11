@@ -132,6 +132,14 @@ type Server struct {
 	policyPublications int
 	publicationContext context.Context //nolint:containedctx // Owned by the server and canceled by Shutdown.
 	cancelPublications context.CancelFunc
+	// writerLease is optional and must be installed before a clustered server
+	// starts accepting sockets. Its deadline caps the actual protected write.
+	writerLease func() (time.Time, bool)
+	// relay is an optional bounded nonblocking queue installed before serving.
+	relay         func(peerPublication) (func() error, error)
+	presencePeer  *peerPresenceHooks
+	clusterPrefix uint64
+	clusterSocket uint32
 }
 
 type application struct {
@@ -149,11 +157,13 @@ type application struct {
 	maintenance     chan struct{}
 	renewalSlots    chan struct{}
 	renewThrough    time.Time // Latest maintenance tick eligible for ordinary renewals.
+	presenceJoining map[string]*pendingPresenceView
 }
 
 type channel struct {
 	subscriptions map[*socket]*subscription
 	members       map[string]*presenceMember
+	peerRoster    *peerPresenceView
 }
 
 type presenceMember struct {

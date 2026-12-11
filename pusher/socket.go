@@ -57,6 +57,7 @@ type subscription struct {
 	topic          *channel // nil after suspension or removal from fanout
 	name           string
 	userID         string
+	peerLeaseID    string
 	info           map[string]any
 	binding        Binding
 	generation     uint64
@@ -229,7 +230,7 @@ func (s *Server) openSocket(app *application, wsConn *ws.Conn, stop context.Canc
 	if s.closed {
 		return nil
 	}
-	id, err := socketID()
+	id, err := s.openSocketID()
 	if err != nil || app.sockets[id] != nil {
 		return nil
 	}
@@ -241,6 +242,19 @@ func (s *Server) openSocket(app *application, wsConn *ws.Conn, stop context.Canc
 	app.sockets[id] = conn
 	s.enqueue(conn, frame{payload: connectionEstablishedFrame(id, s.cfg.ActivityTimeout)})
 	return conn
+}
+
+// openSocketID is called under the gateway mutex. The first segment identifies
+// a gateway boot for cluster control routing; standalone IDs remain random.
+func (s *Server) openSocketID() (string, error) {
+	if s.clusterPrefix == 0 {
+		return socketID()
+	}
+	if _, ready := s.writerLease(); !ready || s.clusterSocket == ^uint32(0) {
+		return "", ErrUnavailable
+	}
+	s.clusterSocket++
+	return strconv.FormatUint(s.clusterPrefix, 10) + "." + strconv.FormatUint(uint64(s.clusterSocket), 10), nil
 }
 
 func (s *Server) closeSocket(conn *socket) {

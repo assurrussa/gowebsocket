@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -199,6 +200,26 @@ func (s *Server) Publish(ctx context.Context, appID string, channels []string, e
 func (s *Server) publish(
 	ctx context.Context, appID string, channels []string, event Event, exceptSocket string, background bool, sender *socket,
 ) error {
+	return s.publishRouted(ctx, appID, channels, event, exceptSocket, background, sender, true)
+}
+
+type peerPublication struct {
+	appID        string
+	channels     []string
+	event        Event
+	exceptSocket string
+}
+
+// receivePeer takes the normal recipient authorization path, but does not
+// republish a publication already accepted by another node.
+func (s *Server) receivePeer(ctx context.Context, message peerPublication) error {
+	return s.publishRouted(ctx, message.appID, message.channels, message.event, message.exceptSocket, true, nil, false)
+}
+
+func (s *Server) publishRouted(
+	ctx context.Context, appID string, channels []string, event Event, exceptSocket string,
+	background bool, sender *socket, relay bool,
+) error {
 	app := s.byID[appID]
 	if app == nil {
 		return ErrInvalid
@@ -210,9 +231,22 @@ func (s *Server) publish(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	pending, err := s.admitPublication(app, channels, encoded, exceptSocket, sender)
-	if err != nil || len(pending) == 0 {
+	var admitRelay func() error
+	if relay && s.relay != nil {
+		admitRelay, err = s.relay(peerPublication{
+			appID: appID, channels: slices.Clone(channels), event: encoded.event, exceptSocket: exceptSocket,
+		})
+		if err != nil {
+			return err
+		}
+	}
+	pending, err := s.admitPublication(app, channels, encoded, exceptSocket, sender, admitRelay)
+	if err != nil {
 		return err
+	}
+
+	if len(pending) == 0 {
+		return nil
 	}
 	if background {
 		//nolint:contextcheck // Accepted HTTP and client events transfer publication ownership to the server.
@@ -355,7 +389,7 @@ func (sub *subscription) acceptsEventCheck() bool {
 // Discover the size of the policy audience and reserve space for it before
 // enqueueing even the ordinary part of a mixed publication.
 func (s *Server) admitPublication(
-	app *application, names []string, encoded encodedPublication, exceptSocket string, sender *socket,
+	app *application, names []string, encoded encodedPublication, exceptSocket string, sender *socket, admitRelay func() error,
 ) ([]eventCandidate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -364,6 +398,9 @@ func (s *Server) admitPublication(
 	}
 	now := time.Now()
 	if sender != nil {
+		if _, ready := s.protectedWriterDeadline(sender, now); !ready {
+			return nil, ErrUnavailable
+		}
 		sub := sender.subs[names[0]]
 		if sub == nil || sub.topic == nil || sub.paused || !publicationEligible(sub, "", now) {
 			return nil, ErrInvalid
@@ -380,17 +417,13 @@ func (s *Server) admitPublication(
 		channels = append(channels, publicationChannel{name: name, topic: topic})
 	}
 
-	count := 0
-	if app.settings.Protected {
-		for _, ch := range channels {
-			for _, sub := range ch.topic.subscriptions {
-				if sub.checkEvent && publicationEligible(sub, exceptSocket, now) {
-					count++
-					if count > maxPolicyPublicationRecipients || s.policyPublications >= maxConcurrentPolicyPublications {
-						return nil, ErrUnavailable
-					}
-				}
-			}
+	count, err := s.policyAudience(app, channels, exceptSocket, now)
+	if err != nil {
+		return nil, err
+	}
+	if admitRelay != nil {
+		if err := admitRelay(); err != nil {
+			return nil, err
 		}
 	}
 	pending := s.queuePublication(channels, encoded, exceptSocket, now, count)
@@ -400,6 +433,25 @@ func (s *Server) admitPublication(
 		s.done.Add(1)
 	}
 	return pending, nil
+}
+
+func (s *Server) policyAudience(
+	app *application, channels []publicationChannel, exceptSocket string, now time.Time,
+) (int, error) {
+	count := 0
+	if app.settings.Protected {
+		for _, ch := range channels {
+			for _, sub := range ch.topic.subscriptions {
+				if sub.checkEvent && publicationEligible(sub, exceptSocket, now) {
+					count++
+					if count > maxPolicyPublicationRecipients || s.policyPublications >= maxConcurrentPolicyPublications {
+						return 0, ErrUnavailable
+					}
+				}
+			}
+		}
+	}
+	return count, nil
 }
 
 func (s *Server) releasePolicyPublication() {
