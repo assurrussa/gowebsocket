@@ -16,16 +16,16 @@ const maxPacket = 1 << 20
 var ErrInvalid = errors.New("cluster relay: invalid input")
 
 type Event struct {
-	AppID        string
-	Channels     []string
-	Name         string
-	Data         string
-	ExceptSocket string
+	AppID        string   `json:"appId"`
+	Channels     []string `json:"channels"`
+	Name         string   `json:"name"`
+	Data         string   `json:"data"`
+	ExceptSocket string   `json:"exceptSocket"`
 }
 
 type packet struct {
-	Node  string
-	Event Event
+	Node  string `json:"node"`
+	Event Event  `json:"event"`
 }
 
 type Relay struct {
@@ -41,8 +41,8 @@ func New(client *redis.Client, namespace, node string) (*Relay, error) {
 	return &Relay{client: client, node: node, topic: namespace + ":event"}, nil
 }
 
-func validIdentifier(value string, max int) bool {
-	return value != "" && len(value) <= max && !strings.ContainsAny(value, ":{}\r\n\x00")
+func validIdentifier(value string, maxLength int) bool {
+	return value != "" && len(value) <= maxLength && !strings.ContainsAny(value, ":{}\r\n\x00")
 }
 
 func valid(event Event) bool {

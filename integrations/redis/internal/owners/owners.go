@@ -56,8 +56,10 @@ return 1
 `)
 
 type Request struct {
-	ID, App, Socket string
-	Body            json.RawMessage
+	ID     string          `json:"id"`
+	App    string          `json:"app"`
+	Socket string          `json:"socket"`
+	Body   json.RawMessage `json:"body"`
 }
 
 // Send routes one authenticated host request to the current owner without
@@ -158,8 +160,8 @@ func validRequest(req Request) bool {
 		len(req.Body) <= 4096 && json.Valid(req.Body)
 }
 
-func identifier(v string, max int) bool {
-	return v != "" && len(v) <= max && !strings.ContainsAny(v, "{}:\r\n\x00")
+func identifier(v string, maxLength int) bool {
+	return v != "" && len(v) <= maxLength && !strings.ContainsAny(v, "{}:\r\n\x00")
 }
 
 func validTTL(ttl time.Duration) bool {

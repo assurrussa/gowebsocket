@@ -29,14 +29,14 @@ const (
 )
 
 type Member struct {
-	ID   string
-	Info json.RawMessage
+	ID   string          `json:"id"`
+	Info json.RawMessage `json:"info"`
 }
 
 type View struct {
-	Epoch    string
-	Revision uint64
-	Members  []Member
+	Epoch    string   `json:"epoch"`
+	Revision uint64   `json:"revision"`
+	Members  []Member `json:"members"`
 }
 
 type Store struct {

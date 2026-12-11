@@ -24,15 +24,15 @@ var (
 )
 
 type Revocation struct {
-	AppID         string
-	Principal     string
-	SessionRef    string
-	MinGeneration uint64
+	AppID         string `json:"appId"`
+	Principal     string `json:"principal"`
+	SessionRef    string `json:"sessionRef"`
+	MinGeneration uint64 `json:"minGeneration"`
 }
 
 type Notice struct {
-	ID         string
-	Revocation Revocation
+	ID         string     `json:"id"`
+	Revocation Revocation `json:"revocation"`
 }
 
 type Coordinator struct {
@@ -57,8 +57,17 @@ func New(ctx context.Context, client *redis.Client, namespace string, quarantine
 	if err != nil {
 		return nil, err
 	}
-	c.epoch = result[0].(string)
-	if remaining := time.Duration(result[1].(int64)) * time.Millisecond; remaining > 0 {
+	if len(result) != 2 {
+		return nil, ErrEpoch
+	}
+	epoch, ok := result[0].(string)
+	remainingMS, valid := result[1].(int64)
+	if !ok || !valid || epoch == "" || remainingMS > quarantine.Milliseconds() {
+		return nil, ErrEpoch
+	}
+	c.epoch = epoch
+	if remainingMS > 0 {
+		remaining := time.Duration(remainingMS * int64(time.Millisecond))
 		timer := time.NewTimer(remaining + time.Millisecond)
 		defer timer.Stop()
 		select {
@@ -93,6 +102,7 @@ return {epoch, redis.call('PTTL', KEYS[3])}
 func (c *Coordinator) topology() []string {
 	return []string{c.key + "epoch", c.key + "nodes", c.key + "quarantine", c.key + "boot-id"}
 }
+
 func mapEpoch(err error) error {
 	if err != nil && strings.Contains(err.Error(), "TOPOLOGY_CHANGED") {
 		return ErrEpoch

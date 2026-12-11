@@ -3,6 +3,7 @@ package barrier_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -87,7 +88,7 @@ func TestStoppedWriterLeaseCannotRenewOrExpandDeadline(t *testing.T) {
 	if _, ready := lease.Deadline(); ready {
 		t.Fatal("writer remained active after stop")
 	}
-	if err := lease.Renew(ctx); err != barrier.ErrExpired {
+	if err := lease.Renew(ctx); !errors.Is(err, barrier.ErrExpired) {
 		t.Fatalf("stopped renewal = %v", err)
 	}
 }
@@ -122,18 +123,18 @@ func TestTopologyResetFencesAnExistingEpoch(t *testing.T) {
 	if err := other.Del(ctx, "{"+ns+":control}:nodes").Err(); err != nil {
 		t.Fatal(err)
 	}
-	if err := old.Renew(ctx, "first", time.Second, false); err != barrier.ErrEpoch {
+	if err := old.Renew(ctx, "first", time.Second, false); !errors.Is(err, barrier.ErrEpoch) {
 		t.Fatalf("old renew = %v", err)
 	}
-	if ready, err := old.Complete(ctx, notice); ready || err != barrier.ErrEpoch {
+	if ready, err := old.Complete(ctx, notice); ready || !errors.Is(err, barrier.ErrEpoch) {
 		t.Fatalf("old receipt = %v, %v", ready, err)
 	}
-	if _, err := old.Begin(ctx, req, time.Second, "first"); err != barrier.ErrEpoch {
+	if _, err := old.Begin(ctx, req, time.Second, "first"); !errors.Is(err, barrier.ErrEpoch) {
 		t.Fatalf("old barrier = %v", err)
 	}
 	early, stop := context.WithTimeout(ctx, 100*time.Millisecond)
 	defer stop()
-	if _, err := barrier.New(early, other, ns, time.Second); err != context.DeadlineExceeded {
+	if _, err := barrier.New(early, other, ns, time.Second); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("restart served early: %v", err)
 	}
 	fresh, err := barrier.New(ctx, other, ns, time.Second)
@@ -144,10 +145,10 @@ func TestTopologyResetFencesAnExistingEpoch(t *testing.T) {
 	if err != nil || first == second {
 		t.Fatalf("boot id reused: %d %d %v", first, second, err)
 	}
-	if _, err := fresh.Begin(ctx, req, time.Second, "missing"); err != barrier.ErrEpoch {
+	if _, err := fresh.Begin(ctx, req, time.Second, "missing"); !errors.Is(err, barrier.ErrEpoch) {
 		t.Fatalf("empty barrier = %v", err)
 	}
-	if err := old.Renew(ctx, "first", time.Second, true); err != barrier.ErrEpoch {
+	if err := old.Renew(ctx, "first", time.Second, true); !errors.Is(err, barrier.ErrEpoch) {
 		t.Fatalf("old epoch reopened: %v", err)
 	}
 }

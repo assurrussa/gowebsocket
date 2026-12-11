@@ -10,6 +10,7 @@ import (
 	"syscall"
 
 	"github.com/assurrussa/gowebsocket/gateway"
+
 	rediscluster "github.com/assurrussa/gowebsocket/integrations/redis"
 )
 
@@ -18,7 +19,8 @@ func main() {
 	namespace := flag.String("redis-namespace", "gowebsocket", "independent gateway cluster namespace")
 	flag.Parse()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err := gateway.Run(ctx, *path, rediscluster.Build(rediscluster.Options{URL: os.Getenv("GOWEBSOCKET_REDIS_URL"), Namespace: *namespace}))
+	opts := rediscluster.Options{URL: os.Getenv("GOWEBSOCKET_REDIS_URL"), Namespace: *namespace}
+	err := gateway.Run(ctx, *path, rediscluster.Build(opts))
 	stop()
 	if err != nil {
 		slog.Error("gowebsocket cluster node stopped", "error", err)

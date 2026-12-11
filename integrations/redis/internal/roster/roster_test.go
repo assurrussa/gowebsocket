@@ -3,6 +3,7 @@ package roster_test
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -65,24 +66,24 @@ func requireMembers(t *testing.T, members []roster.Member, err error, ids ...str
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(members) != len(ids) {
-		t.Fatalf("got %v, want %v", members, ids)
+	actual := make([]string, 0, len(members))
+	for _, member := range members {
+		actual = append(actual, member.ID)
 	}
-	for i, member := range members {
-		if member.ID != ids[i] {
-			t.Fatalf("got %v, want %v", members, ids)
-		}
+	if !slices.Equal(actual, ids) {
+		t.Fatalf("got %v, want %v", actual, ids)
 	}
 }
 
-func fixture(t *testing.T) (*roster.Store, *roster.Store) {
+func fixture(t *testing.T) (a, b *roster.Store) {
 	t.Helper()
 	c1, c2 := testredis.Open(t)
-	a, err := roster.New(c1, strings.ToLower(t.Name()), time.Second)
+	var err error
+	a, err = roster.New(c1, strings.ToLower(t.Name()), time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := roster.New(c2, strings.ToLower(t.Name()), time.Second)
+	b, err = roster.New(c2, strings.ToLower(t.Name()), time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}

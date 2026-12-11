@@ -13,14 +13,14 @@ import (
 	"sync"
 	"time"
 
+	"github.com/assurrussa/gowebsocket/gateway"
+	"github.com/assurrussa/gowebsocket/pusher"
 	"github.com/redis/go-redis/v9"
 
-	"github.com/assurrussa/gowebsocket/gateway"
 	"github.com/assurrussa/gowebsocket/integrations/redis/internal/barrier"
 	"github.com/assurrussa/gowebsocket/integrations/redis/internal/owners"
 	"github.com/assurrussa/gowebsocket/integrations/redis/internal/relay"
 	"github.com/assurrussa/gowebsocket/integrations/redis/internal/roster"
-	"github.com/assurrussa/gowebsocket/pusher"
 )
 
 const (
@@ -82,7 +82,9 @@ type runtime struct {
 	active    map[string]pusher.ClusterPresenceClaim
 }
 
-func start(parent context.Context, cfg pusher.Config, client *redis.Client, ns string, quarantine time.Duration) (*runtime, error) {
+func start(
+	parent context.Context, cfg pusher.Config, client *redis.Client, ns string, quarantine time.Duration,
+) (*runtime, error) {
 	if len(ns) > 64 || strings.ContainsAny(ns, "{}:\r\n\x00") {
 		return nil, errors.New("gowebsocket cluster: invalid Redis namespace")
 	}
@@ -121,6 +123,7 @@ func (r *runtime) prepare(ctx context.Context, cfg pusher.Config, quarantine tim
 	if err := r.prepareAdapters(ctx); err != nil {
 		return err
 	}
+	//nolint:contextcheck // Runner owns and shuts down the server lifecycle.
 	r.server, err = pusher.NewCluster(cfg, pusher.ClusterConfig{
 		SocketPrefix: prefix, WriterDeadline: r.lease.Deadline,
 		Relay: r.enqueueEvent, Join: r.joinPresence, Leave: r.enqueueLeave,
@@ -256,6 +259,7 @@ func (r *runtime) enqueueEvent(m pusher.ClusterPublication) (func() error, error
 		}
 	}, nil
 }
+
 func (r *runtime) enqueueLeave(claim pusher.ClusterPresenceClaim) {
 	// No Redis I/O under the gateway lock. If the queue was saturated, stop
 	// renewing this lease and let Redis remove it when it expires.
@@ -455,8 +459,9 @@ func wait(ctx context.Context, done func() (bool, error)) error {
 }
 
 type presenceNotice struct {
-	App, Channel string
-	View         roster.View
+	App     string      `json:"app"`
+	Channel string      `json:"channel"`
+	View    roster.View `json:"view"`
 }
 
 func (r *runtime) presenceTopic() string { return r.namespace + ":presence" }

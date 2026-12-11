@@ -1,3 +1,4 @@
+//nolint:testpackage // Detached runtime tests inspect local lease and two network gateways.
 package rediscluster
 
 import (
@@ -12,18 +13,20 @@ import (
 	"testing"
 	"time"
 
+	"github.com/assurrussa/gowebsocket/pusher"
 	ws "github.com/fasthttp/websocket"
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
 
 	"github.com/assurrussa/gowebsocket/integrations/redis/internal/testredis"
-	"github.com/assurrussa/gowebsocket/pusher"
 )
 
-const appID = "test-app"
-const appKey = "test-key"
-const secret = "test-secret"
-const protectedRoom = "private-room"
+const (
+	appID         = "test-app"
+	appKey        = "test-key"
+	secret        = "test-secret"
+	protectedRoom = "private-room"
+)
 
 type frame struct {
 	Event   string `json:"event"`
@@ -35,15 +38,16 @@ func TestTwoGatewayRuntime(t *testing.T) {
 	ca, cb, stopRedis := testredis.Stoppable(t)
 	var generation atomic.Uint64
 	generation.Store(1)
+	authorize := func(_ context.Context, requests []pusher.AccessRequest) ([]pusher.AccessDecision, error) {
+		result := make([]pusher.AccessDecision, len(requests))
+		g := generation.Load()
+		for i := range result {
+			result[i] = pusher.AccessDecision{Generation: g, Allowed: g == 1, TTL: time.Minute}
+		}
+		return result, nil
+	}
 	cfg := pusher.Config{AllowMissingOrigin: true, Apps: []pusher.App{
-		{ID: appID, Key: appKey, Secret: secret, Protected: true, Authorize: func(_ context.Context, requests []pusher.AccessRequest) ([]pusher.AccessDecision, error) {
-			result := make([]pusher.AccessDecision, len(requests))
-			g := generation.Load()
-			for i := range result {
-				result[i] = pusher.AccessDecision{Generation: g, Allowed: g == 1, TTL: time.Minute}
-			}
-			return result, nil
-		}},
+		{ID: appID, Key: appKey, Secret: secret, Protected: true, Authorize: authorize},
 		{ID: "open-app", Key: "open-key", Secret: "open-secret"},
 	}}
 	a, urlA, stopA := testGateway(t, cfg, ca)
@@ -51,13 +55,17 @@ func TestTwoGatewayRuntime(t *testing.T) {
 	left, leftID := dialGateway(t, urlA, appKey)
 	right, rightID := dialGateway(t, urlB, appKey)
 	bind := func(r *runtime, id string) {
-		require.NoError(t, r.Register(pusher.Binding{AppID: appID, Channel: protectedRoom, SocketID: id, Principal: "user", SessionRef: "session", Generation: 1}))
+		require.NoError(t, r.Register(pusher.Binding{
+			AppID: appID, Channel: protectedRoom, SocketID: id, Principal: "user", SessionRef: "session", Generation: 1,
+		}))
 	}
 	bind(b, leftID)
 	bind(a, rightID)
 	subscribe(t, left, leftID, appKey, protectedRoom, "")
 	subscribe(t, right, rightID, appKey, protectedRoom, "")
-	require.NoError(t, a.server.Publish(t.Context(), appID, []string{protectedRoom}, pusher.Event{Name: "published", Data: `{"value":1}`}, ""))
+	require.NoError(t, a.server.Publish(
+		t.Context(), appID, []string{protectedRoom}, pusher.Event{Name: "published", Data: `{"value":1}`}, "",
+	))
 	require.Equal(t, "published", readFrame(t, left).Event)
 	require.Equal(t, "published", readFrame(t, right).Event)
 	require.NoError(t, left.WriteJSON(frame{Event: "client-typing", Channel: protectedRoom, Data: `{"typing":true}`}))
@@ -89,7 +97,9 @@ func TestTwoGatewayRuntime(t *testing.T) {
 	stopA()
 	after, id := dialGateway(t, urlB, "open-key")
 	subscribe(t, after, id, "open-key", "public-room", "")
-	require.NoError(t, b.server.Publish(t.Context(), "open-app", []string{"public-room"}, pusher.Event{Name: "reconnected", Data: `{}`}, ""))
+	require.NoError(t, b.server.Publish(
+		t.Context(), "open-app", []string{"public-room"}, pusher.Event{Name: "reconnected", Data: `{}`}, "",
+	))
 	require.Equal(t, "reconnected", readFrame(t, after).Event)
 
 	stopRedis()
@@ -140,7 +150,7 @@ func dialGateway(t *testing.T, location, key string) (*ws.Conn, string) {
 	hello := readFrame(t, conn)
 	require.Equal(t, "pusher:connection_established", hello.Event)
 	var socket struct {
-		ID string `json:"socket_id"`
+		ID string `json:"socket_id"` //nolint:tagliatelle // Pusher wire name.
 	}
 	require.NoError(t, json.Unmarshal([]byte(hello.Data), &socket))
 	return conn, socket.ID
@@ -168,6 +178,7 @@ func subscribe(t *testing.T, conn *ws.Conn, id, key, channel, member string) fra
 	require.Equal(t, "pusher_internal:subscription_succeeded", ack.Event, ack.Data)
 	return ack
 }
+
 func readFrame(t *testing.T, conn *ws.Conn) frame {
 	t.Helper()
 	require.NoError(t, conn.SetReadDeadline(time.Now().Add(5*time.Second)))

@@ -12,14 +12,14 @@ import (
 	"github.com/redis/go-redis/v9"
 )
 
-func Open(t *testing.T) (*redis.Client, *redis.Client) {
+func Open(t *testing.T) (a, b *redis.Client) {
 	t.Helper()
-	a, b, _ := Stoppable(t)
+	a, b, _ = Stoppable(t)
 	return a, b
 }
 
 // Stoppable provides two clients and a force-stop function for failover tests.
-func Stoppable(t *testing.T) (*redis.Client, *redis.Client, func()) {
+func Stoppable(t *testing.T) (a, b *redis.Client, stop func()) {
 	t.Helper()
 	binary := os.Getenv("GOWEBSOCKET_TEST_REDIS_SERVER")
 	if binary == "" {
@@ -39,6 +39,7 @@ func Stoppable(t *testing.T) (*redis.Client, *redis.Client, func()) {
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
 	}
+	//nolint:gosec // An explicit developer-supplied binary is the fixture contract.
 	cmd := exec.CommandContext(t.Context(), binary, "--save", "", "--appendonly", "no",
 		"--bind", "127.0.0.1", "--port", port, "--dir", dir)
 	if err := cmd.Start(); err != nil {
@@ -54,7 +55,7 @@ func Stoppable(t *testing.T) (*redis.Client, *redis.Client, func()) {
 	deadline := time.Now().Add(4 * time.Second)
 	for err := clients[0].Ping(t.Context()).Err(); err != nil; err = clients[0].Ping(t.Context()).Err() {
 		if time.Now().After(deadline) {
-			t.Fatal(fmt.Errorf("Redis fixture: %w", err))
+			t.Fatal(fmt.Errorf("redis fixture: %w", err))
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
