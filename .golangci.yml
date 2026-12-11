@@ -94,9 +94,18 @@ linters:
             - github.com/stretchr/testify
             - golang.org/x/sync
             - github.com/google/uuid
+            - github.com/redis/go-redis/v9 # Optional integrations/redis module.
           deny:
             - pkg: github.com/pkg/errors
               desc: Should be replaced by standard pkg errors package
+        redis-only-in-optional-module:
+          list-mode: lax
+          files:
+            - $all
+            - "!**/integrations/redis/**"
+          deny:
+            - pkg: github.com/redis/go-redis/v9
+              desc: Redis belongs only to the optional gateway module.
     errorlint:
       errorf: true
       asserts: true

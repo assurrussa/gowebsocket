@@ -105,7 +105,7 @@ func TestControlFramesFitSmallestQueue(t *testing.T) {
 		request := struct {
 			Event string         `json:"event"`
 			Data  channelCommand `json:"data"`
-		}{Event: "pusher:subscribe", Data: channelCommand{Channel: tc.channel}}
+		}{Event: testSubscribeEvent, Data: channelCommand{Channel: tc.channel}}
 		require.NoError(t, client.WriteJSON(request))
 		msg := read()
 		require.Equal(t, tc.responseEvent, msg.Event)

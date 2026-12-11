@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -199,20 +200,63 @@ func (s *Server) Publish(ctx context.Context, appID string, channels []string, e
 func (s *Server) publish(
 	ctx context.Context, appID string, channels []string, event Event, exceptSocket string, background bool, sender *socket,
 ) error {
-	app := s.byID[appID]
+	return s.publishRouted(ctx, peerPublication{
+		appID: appID, channels: channels, event: event, exceptSocket: exceptSocket,
+	}, background, sender, true)
+}
+
+type peerPublication struct {
+	appID          string
+	channels       []string
+	event          Event
+	exceptSocket   string
+	presenceSender string
+}
+
+// receivePeer takes the normal recipient authorization path, but does not
+// republish a publication already accepted by another node.
+func (s *Server) receivePeer(ctx context.Context, message peerPublication) error {
+	return s.publishRouted(ctx, message, true, nil, false)
+}
+
+func (s *Server) publishRouted(
+	ctx context.Context, msg peerPublication, background bool, sender *socket, relay bool,
+) error {
+	app := s.byID[msg.appID]
 	if app == nil {
 		return ErrInvalid
 	}
-	encoded, err := s.preparePublication(channels, event, exceptSocket)
+	encoded, err := s.preparePublication(msg.channels, msg.event, msg.exceptSocket)
 	if err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	pending, err := s.admitPublication(app, channels, encoded, exceptSocket, sender)
-	if err != nil || len(pending) == 0 {
+	if msg.presenceSender != "" {
+		if len(msg.channels) != 1 || !stringsPresence(msg.channels[0]) ||
+			!strings.HasPrefix(msg.event.Name, clientEventPrefix) || !validPresenceID(msg.presenceSender) {
+			return ErrInvalid
+		}
+		if err := encoded.setPresenceSender(msg.presenceSender, s.cfg.MaxQueuedBytes); err != nil {
+			return err
+		}
+	}
+	var admitRelay func(string) error
+	if relay && s.relay != nil {
+		msg.event = encoded.event
+		admitRelay, err = s.preparePeerRelay(msg, sender != nil && stringsPresence(msg.channels[0]))
+		if err != nil {
+			return err
+		}
+	}
+	pending, err := s.admitPublication(app, msg.channels, encoded, msg.exceptSocket, sender, admitRelay)
+	if err != nil {
 		return err
+	}
+
+	if len(pending) == 0 {
+		return nil
 	}
 	if background {
 		//nolint:contextcheck // Accepted HTTP and client events transfer publication ownership to the server.
@@ -225,6 +269,27 @@ func (s *Server) publish(
 	defer stop()
 	s.deliverPublication(ctx, app, encoded.event, pending)
 	return nil
+}
+
+func (s *Server) preparePeerRelay(msg peerPublication, presenceClientEvent bool) (func(string) error, error) {
+	msg.channels = slices.Clone(msg.channels)
+	if presenceClientEvent {
+		// Only presence events need relay preparation under the lock: their
+		// sender is read from the still-authorized membership at admission.
+		return func(userID string) error {
+			msg.presenceSender = userID
+			admit, err := s.relay(msg)
+			if err != nil {
+				return err
+			}
+			return admit()
+		}, nil
+	}
+	admit, err := s.relay(msg)
+	if err != nil {
+		return nil, err
+	}
+	return func(string) error { return admit() }, nil
 }
 
 func (s *Server) deliverPublication(ctx context.Context, app *application, event Event, pending []eventCandidate) {
@@ -369,7 +434,7 @@ func (sub *subscription) acceptsEventCheck() bool {
 // Discover the size of the policy audience and reserve space for it before
 // enqueueing even the ordinary part of a mixed publication.
 func (s *Server) admitPublication(
-	app *application, names []string, encoded encodedPublication, exceptSocket string, sender *socket,
+	app *application, names []string, encoded encodedPublication, exceptSocket string, sender *socket, admitRelay func(string) error,
 ) ([]eventCandidate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -378,6 +443,9 @@ func (s *Server) admitPublication(
 	}
 	now := time.Now()
 	if sender != nil {
+		if _, ready := s.protectedWriterDeadline(sender, now); !ready {
+			return nil, ErrUnavailable
+		}
 		sub := sender.subs[names[0]]
 		if sub == nil || sub.topic == nil || sub.paused || !publicationEligible(sub, "", now) {
 			return nil, ErrInvalid
@@ -397,17 +465,13 @@ func (s *Server) admitPublication(
 		channels = append(channels, publicationChannel{name: name, topic: topic})
 	}
 
-	count := 0
-	if app.settings.Protected {
-		for _, ch := range channels {
-			for _, sub := range ch.topic.subscriptions {
-				if sub.checkEvent && publicationEligible(sub, exceptSocket, now) {
-					count++
-					if count > maxPolicyPublicationRecipients || s.policyPublications >= maxConcurrentPolicyPublications {
-						return nil, ErrUnavailable
-					}
-				}
-			}
+	count, err := s.policyAudience(app, channels, exceptSocket, now)
+	if err != nil {
+		return nil, err
+	}
+	if admitRelay != nil {
+		if err := admitRelay(encoded.presenceSender); err != nil {
+			return nil, err
 		}
 	}
 	pending := s.queuePublication(channels, encoded, exceptSocket, now, count)
@@ -417,6 +481,25 @@ func (s *Server) admitPublication(
 		s.done.Add(1)
 	}
 	return pending, nil
+}
+
+func (s *Server) policyAudience(
+	app *application, channels []publicationChannel, exceptSocket string, now time.Time,
+) (int, error) {
+	count := 0
+	if app.settings.Protected {
+		for _, ch := range channels {
+			for _, sub := range ch.topic.subscriptions {
+				if sub.checkEvent && publicationEligible(sub, exceptSocket, now) {
+					count++
+					if count > maxPolicyPublicationRecipients || s.policyPublications >= maxConcurrentPolicyPublications {
+						return 0, ErrUnavailable
+					}
+				}
+			}
+		}
+	}
+	return count, nil
 }
 
 func (s *Server) releasePolicyPublication() {

@@ -59,7 +59,7 @@ func TestInvalidationJoinsOnlyCommittedAffectedWrite(t *testing.T) {
 		c := writerSocket(s, app, "1.2")
 		sub := &subscription{
 			socket: c, name: reviewPrivate, generation: 1,
-			deadline: time.Now().Add(time.Second), binding: Binding{Principal: writerSubject, SessionRef: "login"},
+			deadline: time.Now().Add(time.Second), binding: Binding{Principal: writerSubject, SessionRef: writerSession},
 		}
 		require.NoError(t, s.join(sub))
 		w := &recordingWriter{release: make(chan struct{})}
@@ -124,7 +124,7 @@ func TestPausedWriterRetainsAcknowledgementAndRoster(t *testing.T) {
 	c := writerSocket(s, app, "1.2")
 	sub := &subscription{
 		socket: c, name: "presence-room", userID: writerSubject, generation: 1,
-		deadline: time.Now().Add(time.Minute), binding: Binding{Principal: writerSubject, SessionRef: "login"},
+		deadline: time.Now().Add(time.Minute), binding: Binding{Principal: writerSubject, SessionRef: writerSession},
 	}
 	require.NoError(t, s.join(sub))
 	peer := &subscription{socket: writerSocket(s, app, "2.3"), name: sub.name, userID: writerObserver}
