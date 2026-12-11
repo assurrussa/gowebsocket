@@ -42,5 +42,5 @@ func (c *socket) clientEvent(ctx context.Context, message command) {
 	}
 	// Best effort: an ignored, rate-limited or overloaded whisper never
 	// disconnects the source. It does not promise delivery or persistence.
-	_ = c.server.publish(ctx, c.app.settings.ID, []string{message.Channel}, Event{Name: message.Event, Data: data}, c.id, false, c)
+	_ = c.server.publish(ctx, c.app.settings.ID, []string{message.Channel}, Event{Name: message.Event, Data: data}, c.id, true, c)
 }

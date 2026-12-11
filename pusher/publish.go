@@ -215,7 +215,7 @@ func (s *Server) publish(
 		return err
 	}
 	if background {
-		//nolint:contextcheck // HTTP admission transfers publication ownership to the server.
+		//nolint:contextcheck // Accepted HTTP and client events transfer publication ownership to the server.
 		go s.deliverPublication(s.publicationContext, app, encoded.event, pending)
 		return nil
 	}

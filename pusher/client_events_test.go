@@ -3,6 +3,7 @@ package pusher_test
 import (
 	"context"
 	"encoding/json"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -84,4 +85,38 @@ func TestClientEventsRespectRevokedMembership(t *testing.T) {
 	require.NoError(t, s.Publish(t.Context(), appID, []string{privateChannel},
 		pusher.Event{Name: clientEventMarker, Data: "{}"}, ""))
 	require.Equal(t, clientEventMarker, read(t, peer.Conn).Event)
+}
+
+func TestClientEventsDoNotBlockSocketReader(t *testing.T) {
+	t.Parallel()
+	entered, release := make(chan struct{}, 1), make(chan struct{})
+	var unblock sync.Once
+	defer unblock.Do(func() { close(release) })
+	authorize := func(_ context.Context, requests []pusher.AccessRequest) ([]pusher.AccessDecision, error) {
+		if requests[0].Event != nil {
+			entered <- struct{}{}
+			select {
+			case <-release:
+			case <-t.Context().Done():
+				return nil, t.Context().Err()
+			}
+		}
+		result := make([]pusher.AccessDecision, len(requests))
+		for i := range result {
+			result[i] = pusher.AccessDecision{Allowed: true, Generation: 1, TTL: time.Minute, CheckEvent: true}
+		}
+		return result, nil
+	}
+	s, addr := run(t, pusher.App{ID: appID, Key: appKey, Secret: appSecret, Protected: true, Authorize: authorize})
+	sender, peer := dial(t, addr), dial(t, addr)
+	bind(t, s, sender, privateChannel, annaSubject)
+	bind(t, s, peer, privateChannel, "Boris")
+	whisper(t, sender, privateChannel)
+	select {
+	case <-entered:
+	case <-time.After(time.Second):
+		t.Fatal("recipient event check was not started")
+	}
+	unblock.Do(func() { close(release) })
+	require.Equal(t, "client-typing", read(t, peer.Conn).Event)
 }
