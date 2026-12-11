@@ -243,6 +243,7 @@ type encodedPublication struct {
 	event          Event
 	longestChannel string
 	longestFrame   []byte
+	presenceSender string
 }
 
 func (s *Server) preparePublication(channels []string, event Event, exceptSocket string) (encodedPublication, error) {
@@ -272,11 +273,24 @@ func (s *Server) preparePublication(channels []string, event Event, exceptSocket
 	return encodedPublication{event: event, longestChannel: longest, longestFrame: payload}, nil
 }
 
+// A presence client event carries the signed membership ID, never client input.
+func (encoded *encodedPublication) setPresenceSender(userID string, maxQueuedBytes int) error {
+	if userID == "" {
+		return nil
+	}
+	encoded.presenceSender = userID
+	encoded.longestFrame = encodePresenceEvent(encoded.event.Name, encoded.longestChannel, encoded.event.Data, userID)
+	if len(encoded.longestFrame) > maxQueuedBytes {
+		return ErrInvalid
+	}
+	return nil
+}
+
 func (encoded encodedPublication) frameFor(channel string) []byte {
 	if channel == encoded.longestChannel {
 		return encoded.longestFrame
 	}
-	return encode(encoded.event.Name, channel, encoded.event.Data)
+	return encodePresenceEvent(encoded.event.Name, channel, encoded.event.Data, encoded.presenceSender)
 }
 
 type publicationChannel struct {
@@ -357,6 +371,9 @@ func (s *Server) admitPublication(
 		sub := sender.subs[names[0]]
 		if sub == nil || sub.topic == nil || sub.paused || !publicationEligible(sub, "", now) {
 			return nil, ErrInvalid
+		}
+		if err := encoded.setPresenceSender(sub.userID, s.cfg.MaxQueuedBytes); err != nil {
+			return nil, err
 		}
 	}
 	channels := make([]publicationChannel, 0, len(names))

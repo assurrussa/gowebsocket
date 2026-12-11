@@ -97,6 +97,7 @@ type wireFrame struct {
 	Event   string `json:"event"`
 	Channel string `json:"channel,omitempty"`
 	Data    string `json:"data"`
+	UserID  string `json:"user_id,omitempty"` //nolint:tagliatelle // Pusher wire name.
 }
 
 type command struct {
@@ -112,7 +113,12 @@ type channelCommand struct {
 }
 
 func encode(event, name, data string) []byte {
-	result, _ := json.Marshal(wireFrame{Event: event, Channel: name, Data: data}) //nolint:errchkjson // All fields are strings.
+	return encodePresenceEvent(event, name, data, "")
+}
+
+func encodePresenceEvent(event, name, data, userID string) []byte {
+	frame := wireFrame{Event: event, Channel: name, Data: data, UserID: userID}
+	result, _ := json.Marshal(frame) //nolint:errchkjson // All fields are strings.
 	return result
 }
 

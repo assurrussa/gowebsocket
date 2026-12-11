@@ -34,7 +34,7 @@ func (c *socket) clientEvent(ctx context.Context, message command) {
 		return
 	}
 	if message.Data[0] == '"' {
-		if json.Unmarshal(message.Data, &data) != nil || !json.Valid([]byte(data)) {
+		if json.Unmarshal(message.Data, &data) != nil {
 			return
 		}
 	} else {
