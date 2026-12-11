@@ -32,6 +32,10 @@ const (
 var errRetrySocket = errors.New("pusher: socket needs to resubscribe")
 
 type socket struct {
+	// Client event rate is maintained by the single reader.
+	clientWindow time.Time
+	clientCount  int
+
 	server     *Server
 	app        *application
 	id         string
@@ -96,8 +100,9 @@ type wireFrame struct {
 }
 
 type command struct {
-	Event string          `json:"event"`
-	Data  json.RawMessage `json:"data"`
+	Channel string          `json:"channel"`
+	Event   string          `json:"event"`
+	Data    json.RawMessage `json:"data"`
 }
 
 type channelCommand struct {
@@ -317,6 +322,8 @@ func (c *socket) handle(ctx context.Context, message command) bool {
 			c.server.remove(sub)
 		}
 		c.server.mu.Unlock()
+	default:
+		c.clientEvent(ctx, message)
 	}
 	return true
 }
