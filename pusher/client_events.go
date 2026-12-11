@@ -17,7 +17,7 @@ const (
 func (c *socket) clientEvent(ctx context.Context, message command) {
 	name := strings.TrimPrefix(message.Event, clientEventPrefix)
 	if name == message.Event || name == "" ||
-		!isRestricted(message.Channel) || !validChannel(message.Channel) {
+		!isRestricted(message.Channel) || encryptedChannel(message.Channel) || !validChannel(message.Channel) {
 		return
 	}
 	now := time.Now()
