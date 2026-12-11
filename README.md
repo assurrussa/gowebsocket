@@ -33,8 +33,17 @@ delivery and presence. It continues checking access and sends `4100` after
 a fresh grant so Echo can resubscribe and refresh its state. A definitive denial
 removes the affected subscription and leaves the other channels connected.
 Presence follows Pusher's limits of 100 distinct members, 1 KiB of user info
-and 128 characters per user ID. Cache channels, encrypted channels, whispers
-and multi-node channel distribution are outside this compatibility profile.
+and 128 characters per user ID. Cache channels, encrypted channels and multi-node
+channel distribution are outside this compatibility profile.
+
+Active private and presence channel members can send short-lived Echo
+client events, for example
+`Echo.private('chat.42').whisper('typing', { typing: true })`.
+The source socket is excluded, recipient policies still apply, and each socket
+may send up to 10 events per one-second window. Unsubscribed clients cannot
+publish, and public channels do not accept client events. Payloads are
+client-supplied, not authenticated application state; use signed server
+publication for durable state changes. Client events are best effort.
 
 The gateway checks content-dependent policies in batches of up to 128. It
 admits at most 10,000 subscriptions needing event authorization per publication

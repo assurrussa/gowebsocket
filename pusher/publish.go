@@ -140,7 +140,7 @@ func (s *Server) servePublication(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	event := Event{Name: input.Name, Data: *input.Data}
-	if err := s.publish(r.Context(), appID, channels, event, input.SocketID, true); err != nil {
+	if err := s.publish(r.Context(), appID, channels, event, input.SocketID, true, nil); err != nil {
 		status := http.StatusServiceUnavailable
 		if errors.Is(err, ErrInvalid) {
 			status = http.StatusBadRequest
@@ -193,11 +193,11 @@ func verifyPublication(app App, query url.Values, path string, body []byte, unix
 // delivery is best effort. Publish waits for the event policy checks it admits.
 // Those checks stop when ctx is canceled or the server shuts down.
 func (s *Server) Publish(ctx context.Context, appID string, channels []string, event Event, exceptSocket string) error {
-	return s.publish(ctx, appID, channels, event, exceptSocket, false)
+	return s.publish(ctx, appID, channels, event, exceptSocket, false, nil)
 }
 
 func (s *Server) publish(
-	ctx context.Context, appID string, channels []string, event Event, exceptSocket string, background bool,
+	ctx context.Context, appID string, channels []string, event Event, exceptSocket string, background bool, sender *socket,
 ) error {
 	app := s.byID[appID]
 	if app == nil {
@@ -210,12 +210,12 @@ func (s *Server) publish(
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	pending, err := s.admitPublication(app, channels, encoded, exceptSocket)
+	pending, err := s.admitPublication(app, channels, encoded, exceptSocket, sender)
 	if err != nil || len(pending) == 0 {
 		return err
 	}
 	if background {
-		//nolint:contextcheck // HTTP admission transfers publication ownership to the server.
+		//nolint:contextcheck // Accepted HTTP and client events transfer publication ownership to the server.
 		go s.deliverPublication(s.publicationContext, app, event, pending)
 		return nil
 	}
@@ -243,6 +243,7 @@ type encodedPublication struct {
 	event          Event
 	longestChannel string
 	longestFrame   []byte
+	presenceSender string
 }
 
 func (s *Server) preparePublication(channels []string, event Event, exceptSocket string) (encodedPublication, error) {
@@ -272,11 +273,24 @@ func (s *Server) preparePublication(channels []string, event Event, exceptSocket
 	return encodedPublication{event: event, longestChannel: longest, longestFrame: payload}, nil
 }
 
+// A presence client event carries the signed membership ID, never client input.
+func (encoded *encodedPublication) setPresenceSender(userID string, maxQueuedBytes int) error {
+	if userID == "" {
+		return nil
+	}
+	encoded.presenceSender = userID
+	encoded.longestFrame = encodePresenceEvent(encoded.event.Name, encoded.longestChannel, encoded.event.Data, userID)
+	if len(encoded.longestFrame) > maxQueuedBytes {
+		return ErrInvalid
+	}
+	return nil
+}
+
 func (encoded encodedPublication) frameFor(channel string) []byte {
 	if channel == encoded.longestChannel {
 		return encoded.longestFrame
 	}
-	return encode(encoded.event.Name, channel, encoded.event.Data)
+	return encodePresenceEvent(encoded.event.Name, channel, encoded.event.Data, encoded.presenceSender)
 }
 
 type publicationChannel struct {
@@ -345,12 +359,22 @@ func (sub *subscription) acceptsEventCheck() bool {
 // Discover the size of the policy audience and reserve space for it before
 // enqueueing even the ordinary part of a mixed publication.
 func (s *Server) admitPublication(
-	app *application, names []string, encoded encodedPublication, exceptSocket string,
+	app *application, names []string, encoded encodedPublication, exceptSocket string, sender *socket,
 ) ([]eventCandidate, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
 		return nil, ErrUnavailable
+	}
+	now := time.Now()
+	if sender != nil {
+		sub := sender.subs[names[0]]
+		if sub == nil || sub.topic == nil || sub.paused || !publicationEligible(sub, "", now) {
+			return nil, ErrInvalid
+		}
+		if err := encoded.setPresenceSender(sub.userID, s.cfg.MaxQueuedBytes); err != nil {
+			return nil, err
+		}
 	}
 	channels := make([]publicationChannel, 0, len(names))
 	seen := make(map[string]struct{}, len(names))
@@ -363,7 +387,6 @@ func (s *Server) admitPublication(
 		channels = append(channels, publicationChannel{name: name, topic: topic})
 	}
 
-	now := time.Now()
 	count := 0
 	if app.settings.Protected {
 		for _, ch := range channels {
