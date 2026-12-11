@@ -2,6 +2,7 @@
 package rediscluster
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -243,6 +244,7 @@ func (r *runtime) enqueueEvent(m pusher.ClusterPublication) (func() error, error
 	}
 	data, err := r.relay.Encode(relay.Event{
 		AppID: m.AppID, Channels: m.Channels, Name: m.Event.Name, Data: m.Event.Data, ExceptSocket: m.ExceptSocket,
+		PresenceSender: m.PresenceSender,
 	})
 	if err != nil {
 		return nil, pusher.ErrInvalid
@@ -308,6 +310,7 @@ func (r *runtime) receiveEvents() error {
 		// event do not create an obligation to duplicate the notification.
 		_ = r.server.ReceiveClusterPublication(r.ctx, pusher.ClusterPublication{
 			AppID: m.AppID, Channels: m.Channels, Event: pusher.Event{Name: m.Name, Data: m.Data}, ExceptSocket: m.ExceptSocket,
+			PresenceSender: m.PresenceSender,
 		})
 	}
 	return nil
@@ -475,11 +478,15 @@ func coreView(view roster.View) pusher.ClusterPresenceView {
 }
 
 func (r *runtime) publishPresence(ctx context.Context, claim pusher.ClusterPresenceClaim, view roster.View) error {
-	data, err := json.Marshal(presenceNotice{App: claim.AppID, Channel: claim.Channel, View: view})
-	if err != nil {
+	// The roster stores the already validated JSON. Do not turn a legal
+	// profile into an oversized one while transporting a snapshot.
+	var payload bytes.Buffer
+	encoder := json.NewEncoder(&payload)
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(presenceNotice{App: claim.AppID, Channel: claim.Channel, View: view}); err != nil {
 		return err
 	}
-	return r.client.Publish(ctx, r.presenceTopic(), data).Err()
+	return r.client.Publish(ctx, r.presenceTopic(), payload.Bytes()).Err()
 }
 
 func (r *runtime) joinPresence(ctx context.Context, claim pusher.ClusterPresenceClaim) (pusher.ClusterPresenceView, error) {
@@ -488,11 +495,8 @@ func (r *runtime) joinPresence(ctx context.Context, claim pusher.ClusterPresence
 	}
 	ctx, cancel := context.WithTimeout(ctx, operationBound)
 	defer cancel()
-	data, err := json.Marshal(claim.Info)
-	if err != nil {
-		return pusher.ClusterPresenceView{}, err
-	}
-	view, err := r.presence.JoinView(ctx, claim.AppID, claim.Channel, claim.LeaseID, roster.Member{ID: claim.UserID, Info: data})
+	member := roster.Member{ID: claim.UserID, Info: claim.Info}
+	view, err := r.presence.JoinView(ctx, claim.AppID, claim.Channel, claim.LeaseID, member)
 	if err != nil {
 		return pusher.ClusterPresenceView{}, err
 	}

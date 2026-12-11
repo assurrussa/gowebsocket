@@ -78,11 +78,7 @@ func (f *proofPresenceAuthority) snapshot(channel string) peerPresenceView {
 	view := peerPresenceView{epoch: "proof", revision: f.revision, members: make(map[string]json.RawMessage)}
 	for _, claim := range f.registered {
 		if claim.channel == channel {
-			payload, err := json.Marshal(claim.info)
-			if err != nil {
-				panic(err)
-			}
-			view.members[claim.userID] = payload
+			view.members[claim.userID] = claim.info
 		}
 	}
 	return view

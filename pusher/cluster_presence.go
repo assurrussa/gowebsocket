@@ -9,7 +9,7 @@ import (
 
 type peerPresenceClaim struct {
 	appID, channel, socketID, userID, leaseID string
-	info                                      map[string]any
+	info                                      json.RawMessage
 }
 
 type peerPresenceView struct {
@@ -31,7 +31,7 @@ type peerPresenceHooks struct {
 func (sub *subscription) peerPresence() peerPresenceClaim {
 	return peerPresenceClaim{
 		appID: sub.socket.app.settings.ID, channel: sub.name,
-		socketID: sub.socket.id, userID: sub.userID, leaseID: sub.peerLeaseID, info: sub.info,
+		socketID: sub.socket.id, userID: sub.userID, leaseID: sub.peerLeaseID, info: sub.rawInfo,
 	}
 }
 

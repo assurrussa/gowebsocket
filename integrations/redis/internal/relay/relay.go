@@ -16,11 +16,12 @@ const maxPacket = 1 << 20
 var ErrInvalid = errors.New("cluster relay: invalid input")
 
 type Event struct {
-	AppID        string   `json:"appId"`
-	Channels     []string `json:"channels"`
-	Name         string   `json:"name"`
-	Data         string   `json:"data"`
-	ExceptSocket string   `json:"exceptSocket"`
+	AppID          string   `json:"appId"`
+	Channels       []string `json:"channels"`
+	Name           string   `json:"name"`
+	Data           string   `json:"data"`
+	ExceptSocket   string   `json:"exceptSocket"`
+	PresenceSender string   `json:"presenceSender,omitempty"`
 }
 
 type packet struct {

@@ -18,15 +18,16 @@ type ClusterConfig struct {
 }
 
 type ClusterPublication struct {
-	AppID        string
-	Channels     []string
-	Event        Event
-	ExceptSocket string
+	AppID          string
+	Channels       []string
+	Event          Event
+	ExceptSocket   string
+	PresenceSender string // Authenticated by the origin gateway for presence client events.
 }
 
 type ClusterPresenceClaim struct {
 	AppID, Channel, SocketID, UserID, LeaseID string
-	Info                                      map[string]any
+	Info                                      json.RawMessage
 }
 
 type ClusterPresenceView struct {
@@ -37,7 +38,7 @@ type ClusterPresenceView struct {
 
 // NewCluster installs all transport hooks before callers can accept sockets.
 // Relay prepares a packet and returns its nonblocking queue admission function.
-// Neither that function nor Leave may perform I/O or wait for consumers.
+// Relay, its returned function, and Leave must not perform I/O or wait for consumers.
 func NewCluster(cfg Config, cluster ClusterConfig) (*Server, error) {
 	if cluster.SocketPrefix == 0 || cluster.WriterDeadline == nil || cluster.Relay == nil ||
 		cluster.Join == nil || cluster.Leave == nil {
@@ -50,7 +51,10 @@ func NewCluster(cfg Config, cluster ClusterConfig) (*Server, error) {
 	s.clusterPrefix = cluster.SocketPrefix
 	s.writerLease = cluster.WriterDeadline
 	s.relay = func(m peerPublication) (func() error, error) {
-		return cluster.Relay(ClusterPublication{AppID: m.appID, Channels: m.channels, Event: m.event, ExceptSocket: m.exceptSocket})
+		return cluster.Relay(ClusterPublication{
+			AppID: m.appID, Channels: m.channels, Event: m.event, ExceptSocket: m.exceptSocket,
+			PresenceSender: m.presenceSender,
+		})
 	}
 	s.presencePeer = &peerPresenceHooks{
 		join: func(ctx context.Context, claim peerPresenceClaim) (peerPresenceView, error) {
@@ -65,7 +69,10 @@ func NewCluster(cfg Config, cluster ClusterConfig) (*Server, error) {
 // ReceiveClusterPublication uses the ordinary local recipient policy and does
 // not send the event back to the cluster.
 func (s *Server) ReceiveClusterPublication(ctx context.Context, m ClusterPublication) error {
-	return s.receivePeer(ctx, peerPublication{appID: m.AppID, channels: m.Channels, event: m.Event, exceptSocket: m.ExceptSocket})
+	return s.receivePeer(ctx, peerPublication{
+		appID: m.AppID, channels: m.Channels, event: m.Event, exceptSocket: m.ExceptSocket,
+		presenceSender: m.PresenceSender,
+	})
 }
 
 func (s *Server) ReceiveClusterPresence(app, channel string, view ClusterPresenceView) error {

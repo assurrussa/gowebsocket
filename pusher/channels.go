@@ -1,6 +1,7 @@
 package pusher
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -28,32 +29,47 @@ type presenceData struct {
 	UserInfo json.RawMessage `json:"user_info"` //nolint:tagliatelle // Pusher wire name.
 }
 
-func presence(raw string) (string, map[string]any, error) {
+type parsedPresence struct {
+	id      string
+	info    map[string]any
+	rawInfo json.RawMessage
+}
+
+func presence(raw string) (parsedPresence, error) {
 	var member presenceData
 	if json.Unmarshal([]byte(raw), &member) != nil {
-		return "", nil, ErrInvalid
+		return parsedPresence{}, ErrInvalid
 	}
 	var userID string
 	if json.Unmarshal(member.UserID, &userID) != nil {
 		var number json.Number
 		if err := json.Unmarshal(member.UserID, &number); err != nil {
-			return "", nil, ErrInvalid
+			return parsedPresence{}, ErrInvalid
 		}
 		userID = string(number)
 		for _, digit := range strings.TrimPrefix(userID, "-") {
 			if digit < '0' || digit > '9' {
-				return "", nil, ErrInvalid
+				return parsedPresence{}, ErrInvalid
 			}
 		}
 	}
 	if !validPresenceID(userID) || len(member.UserInfo) > maxPresenceInfo {
-		return "", nil, ErrInvalid
+		return parsedPresence{}, ErrInvalid
 	}
 	var info map[string]any
 	if len(member.UserInfo) > 0 && json.Unmarshal(member.UserInfo, &info) != nil {
-		return "", nil, ErrInvalid
+		return parsedPresence{}, ErrInvalid
 	}
-	return userID, info, nil
+	if len(member.UserInfo) == 0 {
+		member.UserInfo = json.RawMessage("null")
+	}
+	var compact bytes.Buffer
+	// Normalize after enforcing the original input budget. The stored and
+	// relayed snapshots must compare equal even when the host sent whitespace.
+	if err := json.Compact(&compact, member.UserInfo); err != nil {
+		return parsedPresence{}, ErrInvalid
+	}
+	return parsedPresence{id: userID, info: info, rawInfo: compact.Bytes()}, nil
 }
 
 func validPresenceID(id string) bool {
@@ -72,11 +88,11 @@ func (s *Server) subscribe(ctx context.Context, c *socket, params channelCommand
 	}
 	sub := &subscription{socket: c, name: params.Channel}
 	if strings.HasPrefix(params.Channel, presencePrefix) {
-		id, info, err := presence(params.ChannelData)
+		member, err := presence(params.ChannelData)
 		if err != nil {
 			return err
 		}
-		sub.userID, sub.info = id, info
+		sub.userID, sub.info, sub.rawInfo = member.id, member.info, member.rawInfo
 	}
 
 	s.mu.Lock()

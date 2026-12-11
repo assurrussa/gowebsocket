@@ -3,6 +3,7 @@ package pusher_test
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -15,12 +16,17 @@ import (
 
 const clientEventMarker = "marker"
 
-func whisper(t *testing.T, b browser, channel string) {
+func fenceClientEvent(t *testing.T, b browser) {
 	t.Helper()
-	require.NoError(t, b.WriteJSON(envelope{Event: "client-typing", Channel: channel, Data: `{"typing":true}`}))
 	// A pong on this socket fences processing of the earlier client frame.
 	require.NoError(t, b.WriteJSON(envelope{Event: "pusher:ping"}))
 	require.Equal(t, "pusher:pong", read(t, b.Conn).Event)
+}
+
+func whisper(t *testing.T, b browser, channel string) {
+	t.Helper()
+	require.NoError(t, b.WriteJSON(envelope{Event: "client-typing", Channel: channel, Data: `{"typing":true}`}))
+	fenceClientEvent(t, b)
 }
 
 func TestPrivateClientEvents(t *testing.T) {
@@ -119,4 +125,50 @@ func TestClientEventsDoNotBlockSocketReader(t *testing.T) {
 	}
 	unblock.Do(func() { close(release) })
 	require.Equal(t, "client-typing", read(t, peer.Conn).Event)
+}
+
+func TestClientEventsPreserveStringsAndPresenceSender(t *testing.T) {
+	t.Parallel()
+	s, addr := run(t, pusher.App{ID: appID, Key: appKey, Secret: appSecret})
+	sender, peer := dial(t, addr), dial(t, addr)
+	for _, channel := range []string{privateChannel, presenceChannel} {
+		left, right, expectedSender := "", "", ""
+		if channel == presenceChannel {
+			left = `{"user_id":"alice","user_info":{}}`
+			right = `{"user_id":"bob","user_info":{}}`
+			expectedSender = "alice"
+		}
+		subscribe(t, sender, channel, left)
+		subscribe(t, peer, channel, right)
+		if channel == presenceChannel {
+			require.Equal(t, memberAdded, read(t, sender.Conn).Event)
+		}
+		for _, data := range []json.RawMessage{json.RawMessage(`"typing"`), json.RawMessage(`{"typing":true}`)} {
+			require.NoError(t, sender.WriteJSON(struct {
+				Event   string          `json:"event"`
+				Channel string          `json:"channel"`
+				Data    json.RawMessage `json:"data"`
+				UserID  string          `json:"user_id"` //nolint:tagliatelle // Pusher wire name.
+			}{Event: "client-status", Channel: channel, Data: data, UserID: "not-alice"}))
+			fenceClientEvent(t, sender)
+			require.NoError(t, s.Publish(t.Context(), appID, []string{channel},
+				pusher.Event{Name: clientEventMarker, Data: "{}"}, ""))
+			var message struct {
+				envelope
+				UserID *string `json:"user_id"` //nolint:tagliatelle // Pusher wire name.
+			}
+			require.NoError(t, peer.ReadJSON(&message))
+			require.Equal(t, "client-status", message.Event)
+			require.Equal(t, channel, message.Channel)
+			require.Equal(t, strings.Trim(string(data), `"`), message.Data)
+			if expectedSender == "" {
+				require.Nil(t, message.UserID)
+			} else {
+				require.NotNil(t, message.UserID)
+				require.Equal(t, expectedSender, *message.UserID)
+			}
+			require.Equal(t, clientEventMarker, read(t, peer.Conn).Event)
+			require.Equal(t, clientEventMarker, read(t, sender.Conn).Event)
+		}
+	}
 }

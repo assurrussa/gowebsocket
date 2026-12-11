@@ -26,6 +26,7 @@ const (
 	appKey        = "test-key"
 	secret        = "test-secret"
 	protectedRoom = "private-room"
+	pingEvent     = "pusher:ping"
 )
 
 type frame struct {
@@ -70,7 +71,7 @@ func TestTwoGatewayRuntime(t *testing.T) {
 	require.Equal(t, "published", readFrame(t, right).Event)
 	require.NoError(t, left.WriteJSON(frame{Event: "client-typing", Channel: protectedRoom, Data: `{"typing":true}`}))
 	require.Equal(t, "client-typing", readFrame(t, right).Event)
-	require.NoError(t, left.WriteJSON(frame{Event: "pusher:ping"}))
+	require.NoError(t, left.WriteJSON(frame{Event: pingEvent}))
 	require.Equal(t, "pusher:pong", readFrame(t, left).Event)
 
 	sameInfo := `{"user_id":"same","user_info":{"name":"Common"}}`
@@ -91,7 +92,7 @@ func TestTwoGatewayRuntime(t *testing.T) {
 	generation.Store(2)
 	cutoff := pusher.Invalidation{AppID: appID, Principal: "user", MinGeneration: 2}
 	require.NoError(t, a.Invalidate(cutoff))
-	require.NoError(t, right.WriteJSON(frame{Event: "pusher:ping"}))
+	require.NoError(t, right.WriteJSON(frame{Event: pingEvent}))
 	require.Equal(t, "pusher:pong", readFrame(t, right).Event)
 
 	stopA()
@@ -185,4 +186,53 @@ func readFrame(t *testing.T, conn *ws.Conn) frame {
 	var result frame
 	require.NoError(t, conn.ReadJSON(&result))
 	return result
+}
+
+func TestCrossNodePresenceSender(t *testing.T) {
+	ca, cb, _ := testredis.Stoppable(t)
+	cfg := pusher.Config{AllowMissingOrigin: true, Apps: []pusher.App{{ID: appID, Key: appKey, Secret: secret}}}
+	_, urlA, _ := testGateway(t, cfg, ca)
+	_, urlB, _ := testGateway(t, cfg, cb)
+	sender, alice := dialGateway(t, urlA, appKey)
+	peer, bob := dialGateway(t, urlB, appKey)
+	const channel = "presence-room"
+	subscribe(t, sender, alice, appKey, channel, `{"user_id":"alice","user_info":{}}`)
+	subscribe(t, peer, bob, appKey, channel, `{"user_id":"bob","user_info":{}}`)
+	require.Equal(t, "pusher_internal:member_added", readFrame(t, sender).Event)
+	require.NoError(t, sender.WriteJSON(map[string]string{
+		"event": "client-typing", "channel": channel, "data": "typing", "user_id": "forged",
+	}))
+	require.NoError(t, peer.SetReadDeadline(time.Now().Add(4*time.Second)))
+	var event map[string]string
+	require.NoError(t, peer.ReadJSON(&event))
+	require.Equal(t, "client-typing", event["event"])
+	require.Equal(t, "typing", event["data"])
+	require.Equal(t, "alice", event["user_id"])
+	require.NoError(t, sender.WriteJSON(frame{Event: pingEvent}))
+	require.Equal(t, "pusher:pong", readFrame(t, sender).Event)
+}
+
+func TestCrossNodePresencePreservesProfileBudget(t *testing.T) {
+	ca, cb, _ := testredis.Stoppable(t)
+	cfg := pusher.Config{AllowMissingOrigin: true, Apps: []pusher.App{{ID: appID, Key: appKey, Secret: secret}}}
+	_, urlA, _ := testGateway(t, cfg, ca)
+	_, urlB, _ := testGateway(t, cfg, cb)
+	left, leftID := dialGateway(t, urlA, appKey)
+	right, rightID := dialGateway(t, urlB, appKey)
+	const channel = "presence-room"
+	subscribe(t, right, rightID, appKey, channel, `{"user_id":"bob","user_info":{}}`)
+	// 1024 native JSON bytes; default Go HTML escaping would make it larger.
+	profile := strings.Repeat("<&>", 337) + "<"
+	data := `{"user_id":"alice","user_info":{"name": "` + profile + `"}}`
+	subscribe(t, left, leftID, appKey, channel, data)
+	member := readFrame(t, right)
+	require.Equal(t, "pusher_internal:member_added", member.Event)
+	require.JSONEq(t, `{"user_id":"alice","user_info":{"name":"`+profile+`"}}`, member.Data)
+	third, thirdID := dialGateway(t, urlB, appKey)
+	subscribe(t, third, thirdID, appKey, channel, `{"user_id":"carol","user_info":{}}`)
+	// Alice's original profile and the next relayed snapshot represent the
+	// same membership. The new member must not trigger a false Alice update.
+	added := readFrame(t, left)
+	require.Equal(t, "pusher_internal:member_added", added.Event)
+	require.JSONEq(t, `{"user_id":"carol","user_info":{}}`, added.Data)
 }
