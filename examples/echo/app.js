@@ -54,25 +54,30 @@ function message(direction, mode, payload) {
 
 const ready = id => el(id).dataset.state === 'ready';
 let publishing = false;
+let revocation = '';
 function updateControls() {
-  const available = ready(el('encrypted').checked ? 'vault' : 'room');
+  const available = !revocation && ready(el('encrypted').checked ? 'vault' : 'room');
   el('text').disabled = !available;
   el('send').disabled = !available || publishing;
-  el('revoke').disabled = !ready('room') && !ready('vault');
+  el('revoke').textContent = revocation === 'unconfirmed' ? 'Retry revocation' : 'Revoke my access';
+  el('revoke').disabled = revocation ? revocation !== 'unconfirmed' : !ready('room') && !ready('vault');
 }
 
 function state(id, value) {
+  if (revocation && (id === 'room' || id === 'vault')) value = revocation;
   el(id).dataset.state = value;
   el(id).textContent = value;
   updateControls();
 }
 
+// A 403 is already shown in the journal. The badge can also read "revoked".
+const expectedDenials = new Set();
 function observe(id, channel) {
   return channel.subscribed(() => {
     state(id, 'ready');
     journal('ready', id + ' subscribed');
   }).error(() => {
-    if (el(id).dataset.state === 'denied') return;
+    if (expectedDenials.delete(id)) return;
     state(id, 'error');
     report(new Error('Could not subscribe to ' + id));
   });
@@ -96,6 +101,7 @@ async function start() {
           if (!current()) return;
           if (error.status === 403) {
             const id = channelName === 'private-room' ? 'room' : 'vault';
+            expectedDenials.add(id);
             state(id, 'denied');
             journal('denied', id + ' denied · HTTP 403');
           }
@@ -165,16 +171,21 @@ async function start() {
     }
   };
   el('revoke').onclick = async () => {
-    el('revoke').disabled = true;
+    revocation = 'revoking';
+    el('error').textContent = '';
+    state('room', revocation);
+    state('vault', revocation);
     try {
       await post('/revoke', {});
       // Keep the socket and its listeners alive so a late delivery is visible.
-      state('room', 'revoked');
-      state('vault', 'revoked');
+      revocation = 'revoked';
       journal('revoked', names[user] + ' lost private access');
     } catch (error) {
+      revocation = 'unconfirmed';
       report(error);
-      updateControls();
+    } finally {
+      state('room', revocation);
+      state('vault', revocation);
     }
   };
 }

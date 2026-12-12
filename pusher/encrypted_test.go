@@ -74,6 +74,8 @@ func TestEncryptedChannelRelaysOnlyCiphertext(t *testing.T) {
 	whisper(t, a, channel)
 	content := pusher.Event{Name: event, Data: `{"message":"plaintext"}`}
 	require.ErrorIs(t, s.Publish(t.Context(), appID, []string{channel}, content, ""), pusher.ErrInvalid)
+	plaintext := `{"name":"` + event + `","channel":"` + channel + `","data":"{\"message\":\"plaintext\"}"}`
+	require.Equal(t, http.StatusBadRequest, publishHTTP(t, addr, plaintext, time.Now().Unix(), false))
 	nonce := base64.StdEncoding.EncodeToString(make([]byte, 24))
 	ciphertext := base64.StdEncoding.EncodeToString(make([]byte, 32))
 	clean := `{"nonce":"` + nonce + `","ciphertext":"` + ciphertext + `"}`

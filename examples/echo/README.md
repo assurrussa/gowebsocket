@@ -11,7 +11,9 @@ typing. Bob sees a typing hint and receives the message when you send it.
 Switch on **Encrypt payload** to use a second, encrypted channel. Select
 **Guest** to see the private channel denials. **Revoke my access** withdraws
 that demo user's grants until the demo restarts. The public channel stays
-connected. Stop the demo with Ctrl+C.
+connected. If the host cannot confirm the result, sending is disabled.
+Use **Retry revocation** to repeat the notification to the gateway.
+Stop the demo with Ctrl+C.
 
 The command builds the Go host and standalone gateway, installs pinned
 browser packages in a temporary directory and starts both processes on
@@ -33,8 +35,10 @@ stay on loopback HTTP.
 The check uses Laravel Echo 2.6.3 and the encryption build of pusher-js 8.6.0.
 It exercises private delivery, sender exclusion, whisper, guest denial,
 Secretbox decryption with and without Base64 line breaks, plaintext rejection,
-automatic resubscription and revocation. After revocation a second recipient
-still gets the private messages. A public marker reaches the original socket.
+automatic resubscription and revocation, including a lost acknowledgment.
+After revocation a second recipient still gets the private messages. A public
+marker reaches the original socket. On reconnect the revoked user keeps
+public access and sees both private grants denied.
 
 To run either command against a published gateway, pass a complete version
 or Go pseudo-version. The host still builds from this checkout.

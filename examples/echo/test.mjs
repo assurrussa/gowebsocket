@@ -52,11 +52,12 @@ async function ready(page, access = 'ready') {
 }
 
 async function publish(page, mode, text, status = 204) {
-  const actual = await page.evaluate(async fields => {
+  const [actual, gateway] = await page.evaluate(async fields => {
     const response = await fetch('/publish', { method: 'POST', body: new URLSearchParams(fields) });
-    return response.status;
+    return [response.status, response.headers.get('X-Gateway-Status')];
   }, { user: 'alice', mode, text });
   assert.equal(actual, status, mode);
+  assert.equal(gateway, status === 204 ? '200' : String(status), 'Expected a response from the gateway');
 }
 
 const incoming = (page, mode) => page.locator('#messages [data-direction=received][data-mode=' + mode + '] .body');
@@ -109,8 +110,19 @@ try {
 
   const before = bob.frames.length;
   const current = bob.sockets.at(-1);
+  // Drop the first acknowledgment after the host has already revoked access.
+  await bob.page.route('**/revoke', async route => {
+    const result = await route.fetch();
+    assert.equal(result.status(), 204);
+    await route.fulfill({ status: 502, body: 'Lost acknowledgment' });
+  }, { times: 1 });
+  await bob.page.click('#revoke');
+  await ready(bob.page, 'unconfirmed');
+  await expect(bob.page.locator('#send')).toBeDisabled();
+  await expect(bob.page.locator('#revoke')).toHaveText('Retry revocation');
   await bob.page.click('#revoke');
   await ready(bob.page, 'revoked');
+  await expect(bob.page.locator('#error')).toBeEmpty();
   await publish(alice.page, 'plain', 'After revoke');
   await publish(alice.page, 'encrypted', 'Also withheld');
   await publish(alice.page, 'marker', 'Still connected');
@@ -124,11 +136,22 @@ try {
   assert.deepEqual(bob.unsubscribed, [], 'A local unsubscribe would hide failed server revocation');
   assert.ok(!bob.frames.slice(before).some(frame => frame.event === 'Message'));
   assert.ok(!guest.frames.some(frame => frame.event === 'Message' || frame.event === 'client-typing'));
-  assert.deepEqual(errors, []);
   console.log('PASS revocation on a live socket with public marker and authorized recipient');
+
+  await bob.page.evaluate(() => window.demoSocket.close(4100, 'reconnect after revocation'));
+  await expect(bob.page.locator('[data-event=denied]')).toHaveCount(2);
+  await ready(bob.page, 'revoked');
+  assert.notEqual(await bob.page.textContent('#socket-id'), secondID);
+  await expect(bob.page.locator('#error')).toBeEmpty();
+  await expect(bob.page.locator('#send')).toBeDisabled();
+  assert.deepEqual(errors, []);
+  console.log('PASS revoked client reconnects with only public access');
 } finally {
-  await browser?.close();
-  if (demo.exitCode === null) demo.kill('SIGTERM');
-  const [code, signal] = await closed;
-  assert.equal(code, 0, 'Demo shutdown failed ' + (signal ?? code));
+  try {
+    await browser?.close();
+  } finally {
+    if (demo.exitCode === null) demo.kill('SIGTERM');
+    const [code, signal] = await closed;
+    assert.equal(code, 0, 'Demo shutdown failed ' + (signal ?? code));
+  }
 }

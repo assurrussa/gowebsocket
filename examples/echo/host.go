@@ -61,7 +61,14 @@ func (d *demo) routes(origin string, port int, tls bool, auth http.Handler) http
 	} {
 		mux.HandleFunc("POST "+path, func(w http.ResponseWriter, r *http.Request) {
 			r.Body = http.MaxBytesReader(w, r.Body, 8192)
-			if r.Header.Get("Origin") != origin || r.ParseForm() != nil || !d.allowed(r.PostForm.Get("user")) {
+			if r.Header.Get("Origin") != origin || r.ParseForm() != nil {
+				http.Error(w, "denied", http.StatusForbidden)
+				return
+			}
+			// The host commits revocation before notifying the gateway. A lost
+			// acknowledgment must leave just that operation available to retry.
+			user := r.PostForm.Get("user")
+			if !participant(user) || (path != "/revoke" && !d.allowed(user)) {
 				http.Error(w, "denied", http.StatusForbidden)
 				return
 			}
@@ -78,9 +85,13 @@ func (d *demo) routes(origin string, port int, tls bool, auth http.Handler) http
 	})
 }
 
+func participant(user string) bool {
+	return user == "alice" || user == "bob"
+}
+
 func (d *demo) allowed(user string) bool {
 	_, revoked := d.revoked.Load(user)
-	return !revoked && (user == "alice" || user == "bob")
+	return participant(user) && !revoked
 }
 
 func (d *demo) authorize(_ context.Context, batch []pusher.AccessRequest) ([]pusher.AccessDecision, error) {
@@ -185,6 +196,9 @@ func (d *demo) publish(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "publication failed", http.StatusBadGateway)
 		return
 	}
+	// A malformed host request can also return 400. Only a completed
+	// round trip carries the gateway's own response status.
+	w.Header().Set("X-Gateway-Status", strconv.Itoa(status))
 	if status == http.StatusOK {
 		status = http.StatusNoContent
 	}

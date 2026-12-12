@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,6 +17,51 @@ import (
 	"github.com/assurrussa/gowebsocket/pusher"
 	"github.com/assurrussa/gowebsocket/pusher/control"
 )
+
+func gatewayConfig(t *testing.T, addr string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "gateway.json")
+	cfg := `{"public":{"address":"` + addr + `"},"allowMissingOrigin":true,` +
+		`"apps":[{"id":"app","key":"key","secret":"secret"}]}`
+	require.NoError(t, os.WriteFile(path, []byte(cfg), 0o600))
+	return path
+}
+
+type observedListener struct {
+	net.Listener
+	closed chan struct{}
+}
+
+func (l *observedListener) Close() error {
+	err := l.Listener.Close()
+	close(l.closed)
+	return err
+}
+
+func TestRunReleasesListenerBeforeClosingFailedRuntime(t *testing.T) {
+	t.Parallel()
+	item, err := openListener(t.Context(), listenerConfig{}, "127.0.0.1:0", http.NotFoundHandler(), false)
+	require.NoError(t, err)
+	closed := make(chan struct{})
+	item.net = &observedListener{Listener: item.net, closed: closed}
+	failure := errors.New("early runtime failure")
+	failed := make(chan error, 1)
+	failed <- failure
+	var cleaned bool
+	rt := Runtime{Failed: failed, Close: func(context.Context) error {
+		cleaned = true
+		select {
+		case <-closed:
+		default:
+			t.Error("listener still owned by Serve during runtime teardown")
+		}
+		return nil
+	}}
+	err = runListeners(t.Context(), rt, []*listener{item})
+	require.ErrorIs(t, err, failure)
+	require.NotErrorIs(t, err, net.ErrClosed)
+	require.True(t, cleaned)
+}
 
 func TestRunReleasesRuntimeOnFailure(t *testing.T) {
 	t.Parallel()
@@ -31,10 +77,7 @@ func TestRunReleasesRuntimeOnFailure(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
-			path := filepath.Join(t.TempDir(), "gateway.json")
-			cfg := `{"public":{"address":"` + tc.address + `"},"allowMissingOrigin":true,` +
-				`"apps":[{"id":"app","key":"key","secret":"secret"}]}`
-			require.NoError(t, os.WriteFile(path, []byte(cfg), 0o600))
+			path := gatewayConfig(t, tc.address)
 			closeErr := errors.New("close failure")
 			var closed int
 			err := Run(t.Context(), path, func(ctx context.Context, settings pusher.Config) (Runtime, error) {
