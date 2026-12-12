@@ -1,6 +1,6 @@
 # Changelog
 
-## v0.5.0 (unreleased)
+## v0.5.0 (2026-12-12)
 
 - Relay Echo whispers between authorized private and presence subscribers.
   The sender is excluded. Recipient checks can run while the sender answers
