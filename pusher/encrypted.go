@@ -35,6 +35,9 @@ func normalizeCiphertext(data string) (string, error) {
 	if err != nil || len(ciphertext) < secretboxTag {
 		return "", ErrInvalid
 	}
+	// Go accepts CR and LF even in strict mode. Echo's decoder rejects them.
+	envelope.Nonce = base64.StdEncoding.EncodeToString(nonce)
+	envelope.Ciphertext = base64.StdEncoding.EncodeToString(ciphertext)
 	clean, err := json.Marshal(envelope)
 	return string(clean), err
 }

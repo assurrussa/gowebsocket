@@ -2,13 +2,77 @@
 package gateway
 
 import (
+	"context"
+	"errors"
+	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 
+	"github.com/assurrussa/gowebsocket/pusher"
 	"github.com/assurrussa/gowebsocket/pusher/control"
 )
+
+func TestRunReleasesRuntimeOnFailure(t *testing.T) {
+	t.Parallel()
+	const loopbackAddr = "127.0.0.1:0"
+	for _, tc := range []struct {
+		name, address, want            string
+		missingServer, missingRegistry bool
+	}{
+		{name: "missing registry", address: loopbackAddr, missingRegistry: true, want: "invalid runtime"},
+		{name: "missing server", address: loopbackAddr, missingServer: true, want: "invalid runtime"},
+		{name: "listen failure", address: "127.0.0.1:65536", want: "listen:"},
+		{name: "runtime failure", address: loopbackAddr, want: "backend stopped"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			path := filepath.Join(t.TempDir(), "gateway.json")
+			cfg := `{"public":{"address":"` + tc.address + `"},"allowMissingOrigin":true,` +
+				`"apps":[{"id":"app","key":"key","secret":"secret"}]}`
+			require.NoError(t, os.WriteFile(path, []byte(cfg), 0o600))
+			closeErr := errors.New("close failure")
+			var closed int
+			err := Run(t.Context(), path, func(ctx context.Context, settings pusher.Config) (Runtime, error) {
+				failed := make(chan error, 1)
+				failed <- errors.New("backend stopped")
+				var rt Runtime
+				if !tc.missingServer {
+					var err error
+					rt, err = standalone(ctx, settings)
+					require.NoError(t, err)
+					t.Cleanup(func() {
+						shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+						defer cancel()
+						require.NoError(t, rt.Server.Shutdown(shutdown))
+					})
+					if tc.missingRegistry {
+						rt.Registry = nil
+					}
+				}
+				rt.Failed = failed
+				rt.Close = func(shutdown context.Context) error {
+					closed++
+					if rt.Server != nil {
+						event := pusher.Event{Name: "test", Data: "{}"}
+						err := rt.Server.Publish(shutdown, "app", []string{"public"}, event, "")
+						require.ErrorIs(t, err, pusher.ErrUnavailable)
+					}
+					return closeErr
+				}
+				return rt, nil
+			})
+			require.ErrorContains(t, err, tc.want)
+			require.NotErrorIs(t, err, net.ErrClosed)
+			require.Equal(t, 1, closed)
+			require.ErrorIs(t, err, closeErr)
+		})
+	}
+}
 
 func TestBuildKeepsEventLimitWithinHTTPAuthorizationBudget(t *testing.T) {
 	t.Parallel()

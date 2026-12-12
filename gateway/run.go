@@ -85,20 +85,27 @@ func Run(ctx context.Context, path string, build Builder) error {
 	if err != nil {
 		return err
 	}
+	var listeners []*listener
 	if runner.Server == nil || runner.Registry == nil {
-		return errors.New("gowebsocket: invalid runtime")
+		err = errors.New("gowebsocket: invalid runtime")
+	} else {
+		listeners, err = cfg.listen(ctx, runner.Server, runner.Registry, tokens)
 	}
-	listeners, err := cfg.listen(ctx, runner.Server, runner.Registry, tokens)
 	if err == nil {
 		err = serve(ctx, listeners, runner.Failed)
+	} else {
+		// A failed setup can leave the public listener open before Serve
+		// takes ownership. Running HTTP servers close their own listeners.
+		for _, item := range listeners {
+			err = errors.Join(err, item.net.Close())
+		}
 	}
 
 	shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
-	for _, item := range listeners {
-		_ = item.net.Close()
+	if runner.Server != nil {
+		err = errors.Join(err, runner.Server.Shutdown(shutdown))
 	}
-	err = errors.Join(err, runner.Server.Shutdown(shutdown))
 	for _, item := range listeners {
 		err = errors.Join(err, item.http.Shutdown(shutdown))
 	}
