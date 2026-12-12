@@ -17,6 +17,10 @@ server address you configure. The supported profile is public, private and
 presence channels, with signed publication and source socket exclusion.
 The UUID API below remains available for applications with their own clients.
 
+Try the [two-tab Echo demo](examples/echo) with `make echo`. Run
+`make test-echo` for the standalone Chromium and WSS checks. Both commands
+run on loopback without Flint, a database or Redis.
+
 An app can opt into protected subscriptions using the [control API](cmd/gowebsocket/README.md).
 The server owns subscriptions and checks authorization before delivery. A
 revoked channel stops receiving frames on the server, including in a quiet
@@ -309,6 +313,7 @@ system without user-ID labels. Snapshots are observational, not transactional.
 
 ```sh
 make check       # read-only format/vet/lint/test/race/example/consumer gates
+make test-echo   # optional Playwright check with a separate gateway process
 make fix         # explicitly mutating formatter
 make generate    # pinned mockgen; no private toolsmocks command
 make tidy        # explicitly mutating dependency maintenance

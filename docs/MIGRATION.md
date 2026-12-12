@@ -82,6 +82,21 @@ Injected streams/processors/loggers are borrowed. The handler closes only its
 own default processor. A timeout cancels cooperative callbacks but cannot stop
 an arbitrary blocked callback; do not interpret a timed-out Shutdown as complete.
 
+## Upgrading from v0.4.0 to v0.5.0
+
+Existing standalone JSON, Laravel Go Reverb settings and Go constructors
+continue to work. Private and presence subscribers can now send `client-*`
+events. Treat their payloads as untrusted input. Keep application state
+changes on the host. The sender receives no copy of its own whisper.
+
+Encrypted channels require an encryption-capable Pusher client and a host
+that returns the channel key only to authorized subscribers. Publish each
+encrypted event to one channel. Policy callbacks receive the normalized
+envelope, including unwrapped Base64. See the [Echo example](../examples/echo).
+
+The standard binary stays process-local. Multi-node deployments use the
+separately versioned [Redis integration](../integrations/redis).
+
 ## Release gate
 
 Before merging, run the full matrix on Go 1.27.0 and 1.27.1, including real

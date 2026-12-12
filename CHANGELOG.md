@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.5.0 (unreleased)
+
+- Relay Echo whispers between authorized private and presence subscribers.
+  The sender is excluded. Recipient checks can run while the sender answers
+  ping. Each socket has a limit of ten client events per one-second window.
+- Support `private-encrypted-` channels. The host owns encryption and key
+  distribution. The gateway validates the Secretbox envelope and normalizes
+  Base64 before policy checks and delivery so Echo can decode wrapped values.
+- Add a [two-tab Echo example](examples/echo) and a Playwright check for
+  WSS, delivery, reconnection and live revocation.
+- Expose the existing standalone runner through `gateway.Run` and add
+  optional `pusher.NewCluster` transport hooks. Release partially initialized
+  runtime resources on setup failure. The default command stays process-local.
+  The Redis integration has its own module and release cycle.
+
 ## v0.4.0 (2026-12-04)
 
 Added the embeddable Pusher v7 gateway and standalone command for Laravel

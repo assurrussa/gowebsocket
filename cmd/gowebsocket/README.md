@@ -50,6 +50,32 @@ Use the Go package `pusher/control` to serve or call the service endpoints.
 The existing Laravel channel authorization response is still sent to Echo
 after a protected binding is registered.
 
+### Flint Starter on loopback
+
+Run the existing command with its private configuration in a separate process.
+For the independent Starter, set the following on the web process.
+
+```dotenv
+FLINT_REALTIME=true
+FLINT_UPLOAD_REALTIME_EXTERNAL=true
+BROADCAST_CONNECTION=reverb
+REVERB_APP_ID=starter
+REVERB_APP_KEY=starter-live
+REVERB_HOST=127.0.0.1
+REVERB_PORT=8080
+REVERB_SCHEME=http
+FLINT_UPLOAD_REALTIME_CONTROL_URL=http://127.0.0.1:8081
+```
+
+Set `REVERB_APP_SECRET`, `FLINT_UPLOAD_REALTIME_CONTROL_TOKEN` and
+`FLINT_UPLOAD_REALTIME_AUTH_TOKEN` privately to the gateway app's `secret`,
+`controlToken` and `authorizerToken`, respectively. Allow the Starter origin
+and set `authorizerOrigin` to that same origin. Use a different port for
+the Starter itself. The browser and publisher must both reach the public
+listener. Use HTTPS and WSS outside loopback.
+
+### Service endpoints
+
 | Request | Target | Caller |
 | --- | --- | --- |
 | `POST /_gowebsocket/v1/apps/{appID}/bindings` | Control listener | Host |

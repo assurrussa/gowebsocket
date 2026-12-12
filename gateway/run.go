@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/assurrussa/gowebsocket/pusher"
@@ -85,23 +86,41 @@ func Run(ctx context.Context, path string, build Builder) error {
 	if err != nil {
 		return err
 	}
+	var listeners []*listener
 	if runner.Server == nil || runner.Registry == nil {
-		return errors.New("gowebsocket: invalid runtime")
+		err = errors.New("gowebsocket: invalid runtime")
+	} else {
+		listeners, err = cfg.listen(ctx, runner.Server, runner.Registry, tokens)
 	}
-	listeners, err := cfg.listen(ctx, runner.Server, runner.Registry, tokens)
-	if err == nil {
-		err = serve(ctx, listeners, runner.Failed)
+	if err != nil {
+		// A failed setup can leave the public listener open before Serve
+		// takes ownership. Running HTTP servers close their own listeners.
+		for _, item := range listeners {
+			err = errors.Join(err, item.net.Close())
+		}
+		listeners = nil
 	}
+	return errors.Join(err, runListeners(ctx, runner, listeners))
+}
 
+// An empty listener set still needs to release a partially built runtime.
+func runListeners(ctx context.Context, runner Runtime, listeners []*listener) error {
+	var serving sync.WaitGroup
+	var err error
+	if len(listeners) > 0 {
+		err = serve(ctx, listeners, runner.Failed, &serving)
+	}
 	shutdown, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownTimeout)
 	defer cancel()
-	for _, item := range listeners {
-		_ = item.net.Close()
+	if runner.Server != nil {
+		err = errors.Join(err, runner.Server.Shutdown(shutdown))
 	}
-	err = errors.Join(err, runner.Server.Shutdown(shutdown))
 	for _, item := range listeners {
 		err = errors.Join(err, item.http.Shutdown(shutdown))
 	}
+	// Shutdown only waits for listeners already registered with net/http.
+	// An early cancellation or backend failure can race the start of Serve.
+	serving.Wait()
 	if runner.Close != nil {
 		err = errors.Join(err, runner.Close(shutdown))
 	}
@@ -290,17 +309,17 @@ func loopback(addr string) bool {
 	return err == nil && (host == "localhost" || ip.Unmap().IsLoopback())
 }
 
-func serve(ctx context.Context, listeners []*listener, failed <-chan error) error {
+func serve(ctx context.Context, listeners []*listener, failed <-chan error, serving *sync.WaitGroup) error {
 	stopped := make(chan error, len(listeners))
 	for _, item := range listeners {
 		slog.Info("gowebsocket listening", "address", item.net.Addr().String(), "tls", item.http.TLSConfig != nil)
-		go func() {
+		serving.Go(func() {
 			if item.http.TLSConfig != nil {
 				stopped <- item.http.ServeTLS(item.net, "", "")
 				return
 			}
 			stopped <- item.http.Serve(item.net)
-		}()
+		})
 	}
 	select {
 	case <-ctx.Done():
