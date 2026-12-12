@@ -3,7 +3,7 @@ GOLANGCI_VERSION := v2.14.0
 export GOFLAGS ?= -mod=readonly
 GO_FILES := $(shell find . -type f -name '*.go' -not -path './vendor/*')
 
-.PHONY: check fmt-check vet lint test test-race examples consumer fix fmt tidy generate bench-all cover-html
+.PHONY: check fmt-check vet lint test test-race examples consumer fix fmt tidy generate bench-all cover-html echo test-echo
 
 check: fmt-check vet lint test test-race examples consumer
 
@@ -27,6 +27,9 @@ examples:
 
 consumer:
 	bash scripts/test-consumer.sh
+
+echo test-echo:
+	bash examples/echo/run.sh $@
 
 fix:
 	gofmt -w $(GO_FILES)

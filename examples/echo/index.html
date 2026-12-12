@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Echo room · GoWebSockets</title>
+  <link rel="stylesheet" href="/style.css">
+  <script defer src="/pusher.js"></script>
+  <script defer src="/echo.js"></script>
+  <script defer src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <svg viewBox="0 0 40 40" width="40" height="40" fill="none" aria-hidden="true">
+      <rect width="40" height="40" rx="11" fill="#126658"/>
+      <path d="M9 20h4l3-9 6 18 3-9h6" stroke="white" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <strong>GoWebSockets</strong>
+    <a id="second-tab" target="_blank" rel="noopener" href="/?user=bob">Open Bob’s tab ↗</a>
+  </header>
+  <main>
+    <h1>Echo room</h1>
+    <p>Open a second tab to exchange messages. Switch to Guest to try a denied subscription.</p>
+    <section class="controls" aria-label="Demo connection">
+      <label for="user">Join as</label>
+      <select id="user">
+        <option value="alice">Alice</option>
+        <option value="bob">Bob</option>
+        <option value="guest">Guest</option>
+      </select>
+      <button id="connect" disabled>Connect</button>
+      <button id="disconnect" hidden>Disconnect</button>
+      <span id="connection" data-state="connecting" role="status">Connecting</span>
+      <code id="socket-id"></code>
+    </section>
+    <div class="grid">
+      <section class="chat" aria-label="Chat">
+        <h2>Messages</h2>
+        <ol id="messages" aria-live="polite"></ol>
+        <div id="typing" role="status"></div>
+        <form id="composer">
+          <input id="text" aria-label="Message" placeholder="Write a message…" autocomplete="off" maxlength="500" required disabled>
+          <button id="send" disabled>Send</button>
+          <label><input type="checkbox" id="encrypted" role="switch"> Encrypt payload</label>
+        </form>
+      </section>
+      <aside>
+        <section>
+          <h2>Channels</h2>
+          <dl>
+            <dt>Private room</dt><dd id="room"></dd>
+            <dt>Encrypted vault</dt><dd id="vault"></dd>
+            <dt>Public status</dt><dd id="status"></dd>
+          </dl>
+          <button id="revoke" disabled>Revoke my access</button>
+          <p>Revocation lasts until the demo server restarts. The public channel stays live.</p>
+        </section>
+        <section>
+          <h2>Event journal</h2>
+          <ol id="journal" aria-label="Newest events first"></ol>
+        </section>
+      </aside>
+    </div>
+    <p id="error" role="alert"></p>
+  </main>
+  <footer>Loopback demo · No saved history or replay · Typing uses the private room only</footer>
+</body>
+</html>

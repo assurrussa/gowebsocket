@@ -93,11 +93,20 @@ linters:
             - github.com/kazhuravlev/options-gen
             - github.com/stretchr/testify
             - golang.org/x/sync
+            - golang.org/x/crypto/nacl/secretbox # Encrypt at the Echo example host.
             - github.com/google/uuid
             - github.com/redis/go-redis/v9 # Optional integrations/redis module.
           deny:
             - pkg: github.com/pkg/errors
               desc: Should be replaced by standard pkg errors package
+        secretbox-only-in-echo-example:
+          list-mode: lax
+          files:
+            - $all
+            - "!**/examples/echo/**"
+          deny:
+            - pkg: golang.org/x/crypto/nacl/secretbox
+              desc: Only the example host handles channel keys.
         redis-only-in-optional-module:
           list-mode: lax
           files:

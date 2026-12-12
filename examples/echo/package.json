@@ -1,0 +1,9 @@
+{
+  "name": "gowebsocket-echo",
+  "private": true,
+  "dependencies": {
+    "@playwright/test": "1.61.1",
+    "laravel-echo": "2.6.3",
+    "pusher-js": "8.6.0"
+  }
+}
