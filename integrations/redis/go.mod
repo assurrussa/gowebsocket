@@ -16,10 +16,8 @@ require (
 )
 
 require (
-	github.com/assurrussa/gowebsocket v0.0.0
+	github.com/assurrussa/gowebsocket v0.5.0
 	github.com/fasthttp/websocket v1.5.12
 	github.com/redis/go-redis/v9 v9.23.0
 	github.com/stretchr/testify v1.12.1
 )
-
-replace github.com/assurrussa/gowebsocket => ../..
