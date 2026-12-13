@@ -1,7 +1,22 @@
 # Optional Redis gateway
 
-Build from a checkout of GoWebSocket, using the existing standalone
-gateway JSON configuration:
+This optional Go module uses the existing standalone gateway JSON
+configuration. Its versions are independent of the root GoWebSocket module:
+Redis module tags use the `integrations/redis/vX.Y.Z` prefix. The root
+`v0.5.0` tag is not a Redis module release.
+
+To install a published Redis module version, substitute its version (without
+the tag prefix) for `vX.Y.Z`. Use a separate binary directory: the plain and
+Redis-enabled commands both install a binary named `gowebsocket`.
+
+```sh
+redis_bin="$HOME/.local/bin/gowebsocket-redis"
+GOBIN="$redis_bin" go install github.com/assurrussa/gowebsocket/integrations/redis/cmd/gowebsocket@vX.Y.Z
+# Set GOWEBSOCKET_REDIS_URL using the host's secret manager.
+"$redis_bin/gowebsocket" -config /etc/gowebsocket/gateway.json -redis-namespace my-gateway
+```
+
+To build a release candidate from a checkout instead:
 
 ```sh
 cd integrations/redis
